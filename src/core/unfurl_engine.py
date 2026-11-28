@@ -519,6 +519,7 @@ class UnfurlEngine(QObject):
                 self.metadata_ready.emit(url, existing)
                 return
 
+        bumped = False
         with QMutexLocker(self._mutex):
             if norm in self._in_flight:
                 return
@@ -528,20 +529,26 @@ class UnfurlEngine(QObject):
                     # Move to front of queue for immediate dispatch
                     self._queue = [item for item in self._queue if item[1] != norm]
                     self._queue.insert(0, (url, norm, fetch_thumbnail, sess))
-                    self._schedule_dispatch(jitter=False)
-                return
-
-            self._queued_norms.add(norm)
-            self._cache[norm] = LinkMetadata(
-                url=url,
-                domain=extract_domain(url),
-                loading=True
-            )
-            if priority:
-                self._queue.insert(0, (url, norm, fetch_thumbnail, sess))
+                    bumped = True
+                else:
+                    return
             else:
-                self._queue.append((url, norm, fetch_thumbnail, sess))
+                self._queued_norms.add(norm)
+                self._cache[norm] = LinkMetadata(
+                    url=url,
+                    domain=extract_domain(url),
+                    loading=True
+                )
+                if priority:
+                    self._queue.insert(0, (url, norm, fetch_thumbnail, sess))
+                else:
+                    self._queue.append((url, norm, fetch_thumbnail, sess))
 
+        # NOTE: must run OUTSIDE the lock — QMutex is non-recursive and
+        # _schedule_dispatch/_dispatch_next re-acquire it (self-deadlock on the GUI thread).
+        if bumped:
+            self._schedule_dispatch(jitter=False)
+            return
         self._schedule_dispatch(jitter=(not priority))
 
     def request_batch_unfurl(

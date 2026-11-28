@@ -1,7 +1,7 @@
 import os
 import webbrowser
 from typing import List, Dict, Optional, Set
-from PySide6.QtCore import Qt, Signal, QRect
+from PySide6.QtCore import Qt, Signal, QRect, QTimer
 from PySide6.QtGui import QCursor, QIcon, QPainter, QColor, QPalette
 from PySide6.QtWidgets import (
     QFrame, QVBoxLayout, QHBoxLayout, QLabel, 
@@ -93,6 +93,51 @@ class ElidedUrlLabel(QLabel):
         elided = metrics.elidedText(self._display_text, elide_mode, avail_w)
         painter.setPen(self.palette().color(QPalette.WindowText))
         painter.drawText(QRect(2, 0, avail_w, self.height()), Qt.AlignLeft | Qt.AlignVCenter, elided)
+
+
+class LinkLoadingBar(QWidget):
+    """Thin indeterminate sweep bar pinned to a link card's bottom edge.
+    Painting is driven by LinksDrawer's single shared timer (calls tick())."""
+    HEIGHT = 2
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(self.HEIGHT)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._phase = 0.0
+        self.hide()
+
+    def tick(self, phase: float):
+        self._phase = phase
+        self.update()
+
+    def paintEvent(self, _event):
+        w = self.width()
+        if w <= 0:
+            return
+        seg = max(24, int(w * 0.3))
+        x = int(-seg + (w + seg) * self._phase)
+        accent = QColor(ThemeManager.get_palette().get("accent", "#38bdf8"))
+        track = QColor(accent)
+        track.setAlpha(36)
+        p = QPainter(self)
+        p.fillRect(self.rect(), track)
+        p.setClipRect(self.rect())
+        p.fillRect(QRect(x, 0, seg, self.height()), accent)
+        p.end()
+
+
+class LinkCardFrame(QFrame):
+    """Link card that keeps its LinkLoadingBar glued to the bottom edge."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.loading_bar = LinkLoadingBar(self)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        h = LinkLoadingBar.HEIGHT
+        # inset so the bar sits inside the card's rounded border
+        self.loading_bar.setGeometry(6, self.height() - h - 1, max(0, self.width() - 12), h)
 
 
 class ToolWindowTitleBar(FluentTitleBar):
@@ -867,14 +912,54 @@ class LinksDrawer(DrawerFrame):
         self.middle_scroller = MiddleClickAutoScroller(self.scroll, self)
         self.main_layout.addWidget(self.scroll)
         unfurl_engine.metadata_ready.connect(self._on_link_metadata_ready)
+
+        # One shared ~30fps timer animates every visible loading bar; stops when none are left.
+        self._loading_phase = 0.0
+        self._loading_timer = QTimer(self)
+        self._loading_timer.setInterval(33)
+        self._loading_timer.timeout.connect(self._tick_loading_bars)
         self.apply_theme()
 
+    def _tick_loading_bars(self):
+        self._loading_phase = (self._loading_phase + 0.025) % 1.0
+        any_visible = False
+        for card in self.link_cards:
+            try:
+                bar = getattr(card, "loading_bar", None)
+                if bar is not None and not bar.isHidden():
+                    bar.tick(self._loading_phase)
+                    any_visible = True
+            except RuntimeError:
+                continue
+        if not any_visible:
+            self._loading_timer.stop()
+
+    def _set_card_loading(self, card, loading: bool):
+        bar = getattr(card, "loading_bar", None)
+        if bar is None:
+            return
+        bar.setVisible(loading)
+        if loading:
+            bar.raise_()
+            if not self._loading_timer.isActive():
+                self._loading_timer.start()
+
     def _on_link_metadata_ready(self, url: str, meta: LinkMetadata):
-        if not meta or meta.loading or meta.is_fallback or not meta.title:
+        if not meta or meta.loading:
             return
         if not hasattr(self, "link_cards") or not self.link_cards:
             return
         norm = normalize_link(url)
+        # Finished (success, restricted, or fallback after an error): stop the card's loading bar.
+        for card in list(self.link_cards):
+            try:
+                raw_url = card.property("raw_link_url") or card.property("link_url") or ""
+                if raw_url and normalize_link(raw_url) == norm:
+                    self._set_card_loading(card, False)
+            except (RuntimeError, ReferenceError):
+                continue
+        if meta.is_fallback or not meta.title:
+            return
         for card in list(self.link_cards):
             try:
                 raw_url = card.property("raw_link_url") or card.property("link_url") or ""
@@ -1054,7 +1139,7 @@ class LinksDrawer(DrawerFrame):
             is_checked = self.checked_links.get(link, False)
             domain_text = format_domain_badge(link)
 
-            card = QFrame(self.list_widget)
+            card = LinkCardFrame(self.list_widget)
             card.setObjectName("LinkCard")
 
             c_layout = QHBoxLayout(card)
@@ -1211,6 +1296,9 @@ class LinksDrawer(DrawerFrame):
 
             self.list_layout.insertWidget(self.list_layout.count() - 1, card)
             self.link_cards.append(card)
+
+            # Show the loading bar until real metadata arrives (no cached title yet)
+            self._set_card_loading(card, cached_meta is None or cached_meta.loading)
 
         self._update_all_done_button()
         self.apply_filter()
