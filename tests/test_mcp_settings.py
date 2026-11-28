@@ -300,11 +300,22 @@ def test_settings_page_log_install_and_pause(qapp, fake_home):
 
 # -- the bridge an installed build hands to AI apps ---------------------------------------------------
 def test_an_installed_build_points_ai_apps_at_the_bridge_exe_in_the_mcp_folder(monkeypatch, tmp_path):
-    monkeypatch.setattr(mi.sys, "frozen", True, raising=False)
+    # Nuitka builds are detected through app_paths (__compiled__); they never set sys.frozen.
+    from src.core import app_paths
+    monkeypatch.setattr(app_paths, "IS_COMPILED", True)
+    monkeypatch.delattr(mi.sys, "frozen", raising=False)
     monkeypatch.setattr(mi.sys, "executable", str(tmp_path / "Rainy" / "Rainy.exe"))
     cmd, args = mi.server_command()
     assert cmd == str(tmp_path / "Rainy" / "mcp" / "knot-mcp.exe") and args == []
     assert mi.server_entry()["command"] == cmd
+
+
+def test_a_source_checkout_still_points_ai_apps_at_mcp_server_py(monkeypatch):
+    from src.core import app_paths
+    monkeypatch.setattr(app_paths, "IS_COMPILED", False)
+    monkeypatch.delattr(mi.sys, "frozen", raising=False)
+    cmd, args = mi.server_command()
+    assert args and args[0].endswith("mcp_server.py")
 
 
 def test_the_bridge_stays_standard_library_only_so_it_can_be_a_tiny_separate_exe():

@@ -28,6 +28,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
+from .app_paths import is_packaged
+
 SERVER_KEY = "knot-tool"
 KNOWN_KEYS = (SERVER_KEY,)
 BACKUP_SUFFIX = ".knot.bak"
@@ -56,7 +58,10 @@ class McpTarget:
 # ---------------------------------------------------------------------------
 def server_command() -> Tuple[str, List[str]]:
     """The command an AI app should launch to reach this Rainy."""
-    if getattr(sys, "frozen", False):
+    # Nuitka does NOT set sys.frozen (that is PyInstaller's flag), so ask app_paths, which also checks
+    # Nuitka's __compiled__. Getting this wrong made installed builds hand AI apps "Rainy.exe mcp_server.py",
+    # which just launches the whole app instead of the bridge.
+    if is_packaged():
         exe_dir = os.path.dirname(os.path.abspath(sys.executable))
         return os.path.join(exe_dir, "mcp", "knot-mcp.exe"), []   # the small bridge built by scripts/build_nuitka.ps1
     py = os.path.abspath(sys.executable)
