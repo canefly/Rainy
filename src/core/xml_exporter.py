@@ -4,8 +4,9 @@ import xml.etree.ElementTree as ET
 from typing import Optional, Dict, List, Any
 from .models import DocumentState, ScriptItem
 from .parser import normalize_link
-from .timecode_engine import analyze_framerate, parse_timestamp_seconds, seconds_to_frames
+from .timecode_engine import analyze_framerate, parse_timestamp_seconds, seconds_to_frames, xml_source_seconds
 from .database import db
+from . import item_times
 
 AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".aif", ".aiff"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".gif", ".tiff", ".webp"}
@@ -35,6 +36,31 @@ def parse_timecode_to_frames(tc_str: str, fps: float = 23.976) -> int:
         return 0
 
 
+def item_source_frames(item, linked_map: Dict[str, str], exact_fps: float, nominal_base: int, conform_on: bool):
+    """(in_frame, out_frame) of an A-roll clip in the media file, for the FCP XML.
+
+    ONE switch decides everything (Auto-conform):
+      OFF  the writer's numbers are used exactly as written: 20:52 means timecode 00:20:52:00, counted in whole
+           nominal frames (24 per "second" at 23.976). Nothing is corrected, nothing is added.
+      ON   the numbers are treated as real seconds: converted at the TRUE frame rate (23.976 is 24000/1001, which
+           is 1.25 s earlier than the raw count at 20:52) and the file's container start offset is added.
+    """
+    r = item_times.resolve_item(item, linked_map, conform_on=conform_on)
+    info = item_times.conform_info_for_item(item, linked_map)
+
+    def _frame(sec: float) -> int:
+        if not conform_on:
+            return int(round(max(0.0, sec) * nominal_base))
+        return seconds_to_frames(xml_source_seconds(sec, info, True), exact_fps, nominal_base)
+
+    in_frame = _frame(r.in_sec)
+    if item.end_timecode and not item.is_single:
+        out_frame = _frame(r.out_sec)
+    else:
+        out_frame = in_frame + nominal_base * 2
+    return in_frame, out_frame
+
+
 def _format_file_url(local_path: str) -> str:
     clean_p = os.path.abspath(local_path).replace("\\", "/")
     if not clean_p.startswith("/"):
@@ -56,6 +82,7 @@ def generate_fcp_xml(
     along with dialogue markers and metadata annotations.
     """
     linked_map = linked_footage or {}
+    conform_on = item_times.conform_is_on()
     xmeml = ET.Element("xmeml", version="4")
     seq = ET.SubElement(xmeml, "sequence")
     
@@ -109,8 +136,7 @@ def generate_fcp_xml(
         if getattr(item, "is_single", False) or not item.end_timecode:
             continue
 
-        s_frame = parse_timecode_to_frames(item.start_timecode, exact_fps)
-        e_frame = parse_timecode_to_frames(item.end_timecode, exact_fps)
+        s_frame, e_frame = item_source_frames(item, linked_map, exact_fps, nominal_base, conform_on)
         if e_frame <= s_frame:
             e_frame = s_frame + nominal_base * 2
 
@@ -189,8 +215,7 @@ def generate_fcp_xml(
             continue
 
         clip_counter += 1
-        start_frame = parse_timecode_to_frames(item.start_timecode, exact_fps)
-        end_frame = parse_timecode_to_frames(item.end_timecode, exact_fps)
+        start_frame, end_frame = item_source_frames(item, linked_map, exact_fps, nominal_base, conform_on)
         
         # Guard against zero duration: out must strictly exceed in
         if end_frame <= start_frame:
@@ -405,8 +430,7 @@ def build_default_assembly_segments_from_locks(
                 segments.append(ps)
                 seg_idx += 1
 
-        in_frame = parse_timecode_to_frames(item.start_timecode, exact_fps)
-        out_frame = parse_timecode_to_frames(item.end_timecode, exact_fps) if item.end_timecode else (in_frame + nominal_base * 2)
+        in_frame, out_frame = item_source_frames(item, linked_map, exact_fps, nominal_base, item_times.conform_is_on())
         dur_frames = max(nominal_base, out_frame - in_frame)
 
         local_matched = ""
@@ -703,8 +727,8 @@ def generate_assembled_fcp_xml(
                 in_frame = int(seg["in_frame"])
                 out_frame = int(seg["out_frame"])
             elif item_obj:
-                in_frame = parse_timecode_to_frames(item_obj.start_timecode, exact_fps)
-                out_frame = parse_timecode_to_frames(item_obj.end_timecode, exact_fps)
+                in_frame, out_frame = item_source_frames(
+                    item_obj, linked_map, exact_fps, nominal_base, item_times.conform_is_on())
             else:
                 in_frame = parse_timecode_to_frames(seg.get("smpte_in", "00:00:00:00"), exact_fps)
                 out_frame = parse_timecode_to_frames(seg.get("smpte_out", "00:00:02:00"), exact_fps)

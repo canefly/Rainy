@@ -917,7 +917,8 @@ class PreferencesWindow(FramelessWindow):
         tc1_col.setSpacing(1)
         tc1_title = QLabel("Auto-Conform to SMPTE Timecode")
         tc1_title.setObjectName("PrefSectionTitle")
-        tc1_sub = QLabel("Converts Google Drive PTS to exact frames (HH:MM:SS:FF) and compensates audio multiplex delay on copy")
+        tc1_sub = QLabel("ON: every time (cards, copy, A-roll player, AI, XML) is corrected to match Premiere's timecode. "
+                         "OFF: every time is exactly what the script writer wrote, with no changes anywhere.")
         tc1_sub.setObjectName("PrefCaption")
         tc1_sub.setWordWrap(True)
         tc1_sub.setMinimumWidth(0)

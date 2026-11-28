@@ -1,4 +1,5 @@
 import re
+from dataclasses import dataclass
 from typing import Optional, Tuple, Dict, Any
 
 
@@ -265,3 +266,204 @@ def conform_timestamp_for_clip(
     }
 
     return smpte, meta
+
+
+# ---------------------------------------------------------------------------------------------------------
+# One timecode model
+#
+# A card's time exists in three forms. Exact SECONDS are the only thing stored; everything else is derived:
+#
+#   script seconds   what the item stores (ScriptItem.start_seconds / end_seconds): the time the writer meant,
+#                    which is also the time the A-roll player seeks to
+#   shown timecode   what the editor sees on cards, in the trimmer and on the clipboard:
+#                    Premiere timecode (conformed) when auto-conform is on and the footage is probed,
+#                    otherwise script time as HH:MM:SS:FF
+#   XML source time  what the FCP XML needs, see xml_source_seconds()
+#
+# Whatever the editor types or trims is taken in the "shown" form and converted back to script seconds
+# (shown_to_script_seconds), so an edit stays the truth no matter how the conform switch is set later.
+# ---------------------------------------------------------------------------------------------------------
+@dataclass(frozen=True)
+class ConformInfo:
+    fps: float            # exact frame rate of the linked footage
+    nominal: int          # frame base used for timecode labels (24, 25, 30, 60...)
+    offset_sec: float     # container start_time that Premiere adds on top of script time
+    embedded_tc: str      # camera start timecode ("" when none)
+    is_vfr: bool = False
+
+
+def conform_info_from_probe(probed) -> Optional[ConformInfo]:
+    """ConformInfo for a probed media item, or None when the file can't be conformed (not probed / no frame rate)."""
+    if probed is None or float(getattr(probed, "frame_rate", 0.0) or 0.0) <= 0:
+        return None
+    exact, nominal, vfr, _ = analyze_framerate(float(probed.frame_rate))
+    return ConformInfo(
+        fps=exact,
+        nominal=nominal,
+        offset_sec=max(0.0, float(getattr(probed, "start_time", 0.0) or 0.0)),
+        embedded_tc=str(getattr(probed, "start_timecode", "") or ""),
+        is_vfr=bool(getattr(probed, "is_vfr", False)) or vfr,
+    )
+
+
+def _exact_rate(exact_fps: float) -> float:
+    """The true frames-per-second behind a nominal rate (23.976 is really 24000/1001)."""
+    for approx, rate in ((23.976, 24000.0 / 1001.0), (29.97, 30000.0 / 1001.0), (59.94, 60000.0 / 1001.0)):
+        if abs(exact_fps - approx) < 0.01:
+            return rate
+    return float(exact_fps) if exact_fps > 0 else 24000.0 / 1001.0
+
+
+def format_script_time(seconds: float, nominal: int = 24) -> str:
+    """Script time as HH:MM:SS:FF, wall-clock based: 96.0 s is always 00:01:36:00, 96.5 s at 24 is 00:01:36:12."""
+    seconds = max(0.0, float(seconds))
+    nominal = max(1, int(nominal))
+    total_frames = int(round(seconds * nominal))
+    ff = total_frames % nominal
+    total_sec = total_frames // nominal
+    return f"{total_sec // 3600:02d}:{(total_sec // 60) % 60:02d}:{total_sec % 60:02d}:{ff:02d}"
+
+
+def parse_script_time(text: str, nominal: int = 24) -> Optional[float]:
+    """Inverse of format_script_time. Also takes MM:SS, HH:MM:SS and plain seconds. None if it isn't a time."""
+    t = (text or "").strip().replace(";", ":")
+    if not t:
+        return None
+    parts = t.split(":")
+    try:
+        if len(parts) == 4:
+            h, m, s, f = (int(x) for x in parts)
+            return h * 3600 + m * 60 + s + f / max(1, int(nominal))
+        if len(parts) == 3:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+        if len(parts) == 2:
+            return int(parts[0]) * 60 + float(parts[1])
+        if len(parts) == 1:
+            return float(parts[0])
+    except ValueError:
+        return None
+    return None
+
+
+def conform_seconds(script_sec: float, info: ConformInfo) -> str:
+    """Script seconds -> Premiere timecode (HH:MM:SS:FF) for a probed clip."""
+    comp = max(0.0, float(script_sec) + info.offset_sec)
+    frames = seconds_to_frames(comp, info.fps, info.nominal)
+    if info.embedded_tc:
+        frames += smpte_to_frames(info.embedded_tc, info.nominal)
+    return frames_to_smpte(frames, info.nominal)
+
+
+def premiere_tc_to_script_seconds(tc: str, info: ConformInfo) -> Optional[float]:
+    """Inverse of conform_seconds. Accepts a 4-part timecode (frames at the file's base) or a lenient MM:SS."""
+    t = (tc or "").strip().replace(";", ":")
+    parts = t.split(":")
+    if len(parts) == 4:
+        try:
+            frames = sum(int(p) * m for p, m in zip(parts, (3600 * info.nominal, 60 * info.nominal, info.nominal, 1)))
+        except ValueError:
+            return None
+    else:
+        sec = parse_script_time(t, info.nominal)
+        if sec is None:
+            return None
+        frames = int(round(sec * info.nominal))
+    if info.embedded_tc:
+        frames -= smpte_to_frames(info.embedded_tc, info.nominal)
+    return max(0.0, frames / _exact_rate(info.fps) - info.offset_sec)
+
+
+@dataclass(frozen=True)
+class ResolvedTimes:
+    in_sec: float                 # script seconds
+    out_sec: float
+    conformed: bool               # shown_* is a Premiere timecode (auto-conform on AND footage probed)
+    shown_in: str
+    shown_out: str
+    script_in: str                # script time as HH:MM:SS:FF
+    script_out: str
+    nominal: int
+    offset_sec: float = 0.0
+    embedded_tc: str = ""
+    is_vfr: bool = False
+
+
+def resolve_times(
+    in_sec: float,
+    out_sec: float,
+    info: Optional[ConformInfo],
+    conform_on: bool,
+    fallback_nominal: int = 24,
+    script_in_text: str = "",
+    script_out_text: str = "",
+) -> ResolvedTimes:
+    """The numbers every part of the app agrees on for one item: cards, clipboard, trimmer, MCP and XML.
+
+    script_in_text / script_out_text are the item's stored script text (e.g. "20:52"). When the time is not
+    conformed that text is shown exactly as the script author wrote it.
+    """
+    nominal = info.nominal if info else max(1, int(fallback_nominal))
+    script_in = script_in_text or format_script_time(in_sec, nominal)
+    script_out = script_out_text or format_script_time(out_sec, nominal)
+    conformed = bool(conform_on and info is not None)
+    if conformed:
+        shown_in, shown_out = conform_seconds(in_sec, info), conform_seconds(out_sec, info)
+    else:
+        shown_in, shown_out = script_in, script_out
+    return ResolvedTimes(
+        in_sec=float(in_sec), out_sec=float(out_sec), conformed=conformed,
+        shown_in=shown_in, shown_out=shown_out, script_in=script_in, script_out=script_out,
+        nominal=nominal, offset_sec=info.offset_sec if info else 0.0, embedded_tc=info.embedded_tc if info else "",
+        is_vfr=bool(info.is_vfr) if info else False,
+    )
+
+
+def shown_to_script_seconds(
+    text: str,
+    info: Optional[ConformInfo],
+    conform_on: bool,
+    fallback_nominal: int = 24,
+) -> Optional[float]:
+    """What an editor typed in the 'shown' form -> script seconds (None when it isn't a valid time)."""
+    if conform_on and info is not None:
+        return premiere_tc_to_script_seconds(text, info)
+    nominal = info.nominal if info else max(1, int(fallback_nominal))
+    return parse_script_time(text, nominal)
+
+
+def xml_source_seconds(script_sec: float, info: Optional[ConformInfo], conform_on: bool) -> float:
+    """Where in the media file the FCP XML should start a clip.
+
+    The XML's file entries carry no source-timecode element, so an in-point is "seconds from the start of the file".
+    That makes the container start offset relevant (it shifts where Premiere finds the picture) and a camera's
+    embedded timecode NOT (adding it would move a clip by hours). With auto-conform off, or footage not probed,
+    the script time is used untouched.
+    """
+    if conform_on and info is not None:
+        return max(0.0, float(script_sec) + info.offset_sec)
+    return max(0.0, float(script_sec))
+
+
+def duration_display_for(seconds: float) -> str:
+    """'2s', '44s', '1m 15s' (the card's duration text); '--' for zero."""
+    seconds = max(0.0, float(seconds))
+    if seconds >= 60:
+        mins, secs = int(seconds // 60), int(seconds % 60)
+        return f"{mins}m {secs}s" if secs else f"{mins}m"
+    if seconds >= 1:
+        return f"{int(seconds)}s"
+    return "--"
+
+
+def apply_times_to_item(item, in_sec: float, out_sec: float, nominal: int = 24) -> None:
+    """The ONE way a card's times change (card edit, trimmer, MCP): exact seconds first, text derived from them."""
+    in_sec = max(0.0, float(in_sec))
+    has_range = (not getattr(item, "is_single", False)) or bool(getattr(item, "end_timecode", ""))
+    out_sec = max(in_sec, float(out_sec)) if has_range else in_sec
+    item.start_seconds = in_sec
+    item.end_seconds = out_sec
+    item.duration_seconds = max(0.0, out_sec - in_sec)
+    item.duration_display = duration_display_for(item.duration_seconds)
+    item.start_timecode = format_script_time(in_sec, nominal)
+    if has_range:
+        item.end_timecode = format_script_time(out_sec, nominal)

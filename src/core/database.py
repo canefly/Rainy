@@ -340,14 +340,29 @@ class Database:
             return [{"path": r["path"], "name": r["name"], "updated_at": r["updated_at"]} for r in rows]
 
     # Delta Overrides (Non-destructive in-memory edits, persisted inside .rainyproj savefiles)
-    def save_override(self, doc_signature: str, item_id: str, start_tc: str, end_tc: str, text: Optional[str] = None):
+    def save_override(self, doc_signature: str, item_id: str, start_tc: str, end_tc: str, text: Optional[str] = None,
+                      start_sec: Optional[float] = None, end_sec: Optional[float] = None):
+        """start_sec / end_sec are the exact script seconds; they win over the text whenever the project is loaded
+        (the HH:MM:SS:FF text alone can't be turned back into exact seconds without knowing the frame rate)."""
         if not hasattr(self, "_in_memory_overrides"):
             self._in_memory_overrides = {}
-        self._in_memory_overrides.setdefault(doc_signature, {})[item_id] = {
+        entry = {
             "start_tc": start_tc,
             "end_tc": end_tc,
             "text": text
         }
+        if start_sec is not None:
+            entry["start_sec"] = float(start_sec)
+        if end_sec is not None:
+            entry["end_sec"] = float(end_sec)
+            if start_sec is not None:
+                entry["dur_sec"] = max(0.0, float(end_sec) - float(start_sec))
+        self._in_memory_overrides.setdefault(doc_signature, {})[item_id] = entry
+
+    def delete_overrides(self, doc_signature: str):
+        """Forgets every trim/timecode override held for a script signature (used by Re-import's reset)."""
+        if hasattr(self, "_in_memory_overrides") and doc_signature:
+            self._in_memory_overrides.pop(doc_signature, None)
 
     def get_overrides(self, doc_signature: str) -> Dict[str, Dict[str, Any]]:
         if not hasattr(self, "_in_memory_overrides"):

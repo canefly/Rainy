@@ -40,6 +40,12 @@ class MainWindow(FluentWindow):
         self.current_doc: Optional[DocumentState] = None
         self.thread_pool = QThreadPool.globalInstance()
 
+        # One script parse at a time (see load_docx_file); Re-import sets the reset flags below
+        self._parsing = False
+        self._parse_dialog = None
+        self._parse_reset = False
+        self._reset_old_signature = ""
+
         # License gate: while True the whole app is replaced by the gate screen (see _set_gated)
         self._gated = False
         self._license_locked = False    # the license says locked
@@ -807,10 +813,14 @@ class MainWindow(FluentWindow):
             self.open_workspace()
         self.workspace_view.toggle_split_view()
 
-    def load_docx_file(self, file_path: str):
-        """Asynchronous, non-blocking DOCX parser using worker threads."""
+    def load_docx_file(self, file_path: str, reset: bool = False):
+        """Asynchronous, non-blocking DOCX parser using worker threads. reset=True is Re-import (clean start)."""
         if self._gated:
-            return
+            return False
+        if self._parsing:
+            # A second click must not queue a second parse + heavy workspace load behind the first one
+            self._notify_still_parsing()
+            return False
         if not os.path.exists(file_path):
             InfoBar.error(
                 title="File Not Found",
@@ -819,16 +829,67 @@ class MainWindow(FluentWindow):
                 position=InfoBarPosition.TOP_RIGHT,
                 duration=3000
             )
-            return
+            return False
 
-        worker = DocxParseWorker(file_path)
+        self._begin_parse_ui()
+        worker = DocxParseWorker(file_path, fresh=reset)
+        worker.signals.progress.connect(self._on_parse_progress)
         worker.signals.finished.connect(self._on_parse_finished)
         worker.signals.error.connect(self._on_parse_error)
         self.thread_pool.start(worker)
+        return True
+
+    def _notify_still_parsing(self):
+        InfoBar.warning(
+            title="Still reading the script",
+            content="Wait for the current import to finish.",
+            parent=self,
+            position=InfoBarPosition.TOP_RIGHT,
+            duration=2500
+        )
+
+    def _begin_parse_ui(self):
+        """Modal progress window: the app can't be used until the parse is done, so say so plainly."""
+        self._parsing = True
+        try:
+            from .components.parse_progress import ParseProgressDialog
+            self._parse_dialog = ParseProgressDialog(self)
+            self._parse_dialog.show()
+        except Exception:
+            self._parse_dialog = None
+
+    def _end_parse_ui(self):
+        self._parsing = False
+        dlg, self._parse_dialog = self._parse_dialog, None
+        if dlg is not None:
+            try:
+                dlg.finish()
+            except Exception:
+                pass
+
+    def _on_parse_progress(self, pct: int, msg: str):
+        dlg = self._parse_dialog
+        if dlg is not None:
+            try:
+                dlg.set_progress(pct, msg)
+            except Exception:
+                pass
 
     def _on_parse_finished(self, doc_state: DocumentState):
+        self._end_parse_ui()
+        reset, self._parse_reset = self._parse_reset, False
+        old_sig, self._reset_old_signature = self._reset_old_signature, ""
         self.current_doc = doc_state
-        self.workspace_view.load_document(doc_state)
+        if reset:
+            if old_sig:
+                db.delete_overrides(old_sig)
+            self.workspace_view.load_document(
+                doc_state,
+                project_path=getattr(self.workspace_view, "current_project_path", "") or None,
+                reset_script_state=True,
+            )
+        else:
+            self.workspace_view.load_document(doc_state)
 
         # Update sidebar badge counts
         all_notes_count = len(doc_state.notes) + len(doc_state.custom_notes)
@@ -840,6 +901,9 @@ class MainWindow(FluentWindow):
         self.open_workspace()
 
     def _on_parse_error(self, err_msg: str):
+        self._end_parse_ui()
+        self._parse_reset = False
+        self._reset_old_signature = ""
         InfoBar.error(
             title="Parser Error",
             content=f"Failed to parse document: {err_msg}",
@@ -883,19 +947,40 @@ class MainWindow(FluentWindow):
         self.load_docx_file(file_path)
 
     def _on_menu_reimport_script(self):
-        """Re-imports script text from DOCX while preserving existing checklist, overrides, and footage links."""
+        """Re-import / Refresh: a hard wall, then a clean start. The project file is the editor's state and the
+        .docx is only ever read, so this recomputes everything built from the script (footage links and the
+        voiceover transcript/review are kept). A backup of the project is written first."""
         if not self.current_doc:
             return
-        target_docx = getattr(self.current_doc, "file_path", "") or ""
-        if not target_docx or not os.path.exists(target_docx):
+        if self._parsing:
+            self._notify_still_parsing()
+            return
+        from .components.reimport_wall import ReimportWallDialog, CHOICE_PICK, CHOICE_REPARSE
+
+        linked = getattr(self.current_doc, "file_path", "") or ""
+        linked = linked if linked and os.path.exists(linked) else ""
+        wall = ReimportWallDialog(linked, self)
+        wall.exec()
+        if wall.choice not in (CHOICE_PICK, CHOICE_REPARSE):
+            return
+
+        target_docx = linked if wall.choice == CHOICE_REPARSE else ""
+        if not target_docx:
             target_docx, _ = QFileDialog.getOpenFileName(
                 self,
-                f"Locate Updated Word Document for {self.current_doc.name}",
-                "",
+                f"Choose the Word Document for {self.current_doc.name}",
+                os.path.dirname(linked) if linked else "",
                 "Word Documents (*.docx);;All Files (*.*)"
             )
-        if target_docx and os.path.exists(target_docx):
-            self.load_docx_file(target_docx)
+        if not target_docx or not os.path.exists(target_docx):
+            return
+
+        self.workspace_view.backup_project_before_reset()
+        self._parse_reset = True
+        self._reset_old_signature = getattr(self.current_doc, "file_signature", "") or ""
+        if not self.load_docx_file(target_docx, reset=True):
+            self._parse_reset = False
+            self._reset_old_signature = ""
 
     def _on_menu_open_doc(self):
         file_path, _ = QFileDialog.getOpenFileName(
@@ -944,7 +1029,9 @@ class MainWindow(FluentWindow):
                         itm_id,
                         ov.get("start_tc") or ov.get("in_tc") or "",
                         ov.get("end_tc") or ov.get("out_tc") or "",
-                        ov.get("text")
+                        ov.get("text"),
+                        start_sec=ov.get("start_sec"),
+                        end_sec=ov.get("end_sec"),
                     )
             self.workspace_view.load_document(doc_state, project_path=proj_path)
 

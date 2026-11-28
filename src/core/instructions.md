@@ -148,3 +148,12 @@ The VO audio is already cut mechanically, before you do anything:
   - Every camera clip with video on `V1` and audio on `A2` must contain matching `<sourcetrack>` and `<link>` elements pointing to both tracks. Without this, Premiere Pro treats them as detached clips.
 - **Framerate:** Conforms strictly to requested fps (e.g. 30 fps: `timebase=30, ntsc=FALSE`).
 - **Markers:** Disabled by default (`include_clip_markers=False`) for a clean editor timeline.
+
+### F. Timestamps and the Auto-Conform switch
+The editor's **Auto-Conform to SMPTE** setting decides which timestamp they see on cards, in the A-roll player and on the clipboard, and it also changes the XML. Check it before you reason about any time.
+- `get_workspace_status` and `get_masked_script_and_aroll` both report `auto_conform_smpte` (true/false) and a `timestamp_note`.
+- Every A-roll cue has `smpte_in` / `smpte_out` (what the editor sees), `script_in` / `script_out` (the script's own time, always) and `conformed` (true when `smpte_*` is a Premiere timecode for linked, probed footage).
+- **One switch controls everything.** **ON:** `smpte_*` are Premiere timecodes, and the XML converts the script's times at the true frame rate (23.976 is 24000/1001) and adds the footage's container start offset. **OFF:** `smpte_*` are the script's own times exactly as written, and the XML uses them as-is (whole nominal frames, no correction, no offset).
+- `in_frame` / `out_frame` are exactly what the XML will use under the current switch.
+- **Whatever the editor typed or trimmed by hand is the truth.** It is already in these numbers: never "correct" a time they set, and never assume a card still carries the script's original time.
+- If the editor switches the setting between your export and your answer, fetch again: the numbers change with it.

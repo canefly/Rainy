@@ -154,7 +154,7 @@ class TimelineCanvas(QWidget):
 class TimelineList(QFrame):
     """Right Pane: Clean NLE-style A-Roll Timeline checklist container."""
     item_checked_changed = Signal(str, bool)
-    item_timecode_changed = Signal(str, str)
+    item_times_edited = Signal(str, float, float)
     sync_script_requested = Signal(int, str)
     copy_feedback_requested = Signal(str)
     open_settings_requested = Signal(str)
@@ -437,7 +437,7 @@ class TimelineList(QFrame):
             if self._is_compact:
                 card.set_compact_mode(True)
             card.item_checked_changed.connect(self._on_card_checked_changed)
-            card.item_timecode_changed.connect(self.item_timecode_changed.emit)
+            card.item_times_edited.connect(self.item_times_edited.emit)
             card.sync_script_requested.connect(self.sync_script_requested.emit)
             card.copy_feedback_requested.connect(self.copy_feedback_requested.emit)
             card.card_target_clicked.connect(self.card_target_clicked.emit)

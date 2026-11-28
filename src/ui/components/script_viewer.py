@@ -967,7 +967,7 @@ class ScriptViewer(QFrame):
     timestamp_sync_clicked = Signal(str, int)
     add_note_requested = Signal(str)
     copy_feedback_requested = Signal(str)
-    save_docx_requested = Signal(list)
+    save_requested = Signal(list)   # edited blocks -> saved to the project file (the .docx is never written)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1042,10 +1042,10 @@ class ScriptViewer(QFrame):
         self.edit_btn.clicked.connect(self.toggle_edit_mode)
         header.addWidget(self.edit_btn)
 
-        self.save_btn = QPushButton("Save .docx", self)
+        self.save_btn = QPushButton("Save", self)
         self.save_btn.setCursor(QCursor(Qt.PointingHandCursor))
         self.save_btn.setFixedHeight(24)
-        self.save_btn.setToolTip("Save edits to .docx file and refresh timeline (Ctrl+S)")
+        self.save_btn.setToolTip("Save your script edits to this project (Ctrl+S). The original .docx is read-only and is never changed.")
         self.save_btn.clicked.connect(self.save_edits)
         self.save_btn.hide()
         header.addWidget(self.save_btn)
@@ -1406,7 +1406,7 @@ class ScriptViewer(QFrame):
             self.cancel_edit_btn.setVisible(enabled)
             self.edit_btn.setText("Editing" if enabled else "Edit")
             self.is_dirty = False
-            self.save_btn.setText("Save .docx")
+            self.save_btn.setText("Save")
             if enabled:
                 self.browser.setFocus()
             else:
@@ -1428,7 +1428,7 @@ class ScriptViewer(QFrame):
         if self._updating_programmatically or getattr(self.browser, "_is_paginating", False) or not self.is_edit_mode:
             return
         self.is_dirty = True
-        self.save_btn.setText("Save .docx *")
+        self.save_btn.setText("Save *")
         if self.view_mode == "document":
             self.browser._apply_document_margins()
             if self.browser.viewport():
@@ -1541,7 +1541,7 @@ class ScriptViewer(QFrame):
         cursor.select(QTextCursor.BlockUnderCursor)
         cursor.mergeCharFormat(char_fmt)
         self.is_dirty = True
-        self.save_btn.setText("Save .docx *")
+        self.save_btn.setText("Save *")
 
     def insert_editor_tag(self):
         if not self.is_edit_mode:
@@ -1694,7 +1694,7 @@ class ScriptViewer(QFrame):
         edited_blocks = self.extract_edited_blocks()
         self.is_dirty = False
         self.set_edit_mode(False)
-        self.save_docx_requested.emit(edited_blocks)
+        self.save_requested.emit(edited_blocks)
 
     def copy_selection(self):
         """Copies highlighted script text (or full script if no selection) to clipboard with toast feedback."""
@@ -2398,7 +2398,7 @@ class ScriptViewer(QFrame):
         action_copy = menu.addAction("Copy (Ctrl+C)" if selected_text else "Copy Script (Ctrl+C)")
         action_select_all = menu.addAction("Select All (Ctrl+A)")
         action_edit_toggle = menu.addAction("Exit Edit Mode" if self.is_edit_mode else "Edit Script (Ctrl+E)")
-        action_save = menu.addAction("Save to .docx (Ctrl+S)") if self.is_edit_mode else None
+        action_save = menu.addAction("Save (Ctrl+S)") if self.is_edit_mode else None
         action_note = None
         if selected_text:
             action_note = menu.addAction(f"Add Note: '{selected_text[:22]}...'")

@@ -16,7 +16,7 @@ from .models import DocumentState, ScriptItem, VOSegment
 from .parser import normalize_link
 from .timecode_engine import analyze_framerate
 from .xml_exporter import parse_timecode_to_frames
-from . import app_paths
+from . import app_paths, item_times
 from .database import db
 from .logger import get_logger
 from .vo_islands import DetectionSettings, analyze_and_snap_part, load_or_compute_envelope, slim_segments
@@ -1030,16 +1030,18 @@ def build_masked_script_payload(
     """
     linked_map = linked_footage or {}
     exact_fps, nominal_base, _, _ = analyze_framerate(fps)
+    conform_on = item_times.conform_is_on()
 
     # Group A-Roll ScriptItems by their paragraph sync_id
     items_by_sync: Dict[int, List[Dict[str, Any]]] = {}
     aroll_manifest: List[Dict[str, Any]] = []
 
     for item in doc_state.items:
-        in_frame = parse_timecode_to_frames(item.start_timecode, exact_fps)
-        out_frame = parse_timecode_to_frames(item.end_timecode, exact_fps) if item.end_timecode else (in_frame + nominal_base * 2)
+        from .xml_exporter import item_source_frames
+        in_frame, out_frame = item_source_frames(item, linked_map, exact_fps, nominal_base, conform_on)
         dur_frames = max(nominal_base, out_frame - in_frame)
         dur_sec = round(dur_frames / exact_fps, 3)
+        shown = item_times.resolve_item(item, linked_map, conform_on=conform_on)
 
         matched_file = ""
         for lk in (item.links or []):
@@ -1054,8 +1056,14 @@ def build_masked_script_payload(
             "row_index": item.row_index,
             "sync_id": item.sync_id,
             "meta": item.meta,
-            "smpte_in": item.start_timecode,
-            "smpte_out": item.end_timecode or item.start_timecode,
+            # smpte_in/out = what the editor sees on the card: a Premiere timecode when "conformed" is true,
+            # otherwise the script's own time. script_in/out is always the script's own time. Edits the editor
+            # made by hand are already in these numbers (what they typed is the truth).
+            "smpte_in": shown.shown_in,
+            "smpte_out": shown.shown_out,
+            "script_in": shown.script_in,
+            "script_out": shown.script_out,
+            "conformed": shown.conformed,
             "in_frame": in_frame,
             "out_frame": out_frame,
             "duration_frames": dur_frames,
@@ -1088,6 +1096,7 @@ def build_masked_script_payload(
                 tokens.append(
                     f'<<AROLL_CLIP row={cue["row_index"]} item_id="{cue["item_id"]}" '
                     f'meta="{cue["meta"]}" smpte_in="{cue["smpte_in"]}" smpte_out="{cue["smpte_out"]}" '
+                    f'tc="{"premiere" if cue["conformed"] else "script"}" '
                     f'dur_sec={cue["duration_seconds"]} file="{cue["bound_file_name"]}">>'
                 )
             masked_lines.append({
@@ -1115,6 +1124,16 @@ def build_masked_script_payload(
         "nominal_timebase": nominal_base,
         "total_blocks": len(doc_state.blocks),
         "total_aroll_clips": len(aroll_manifest),
+        "auto_conform_smpte": conform_on,
+        "timestamp_note": (
+            "auto_conform_smpte is ON: for clips with linked, probed footage smpte_in/smpte_out are Premiere "
+            "timecodes (conformed: true); the XML converts the script's times at the true frame rate and adds the "
+            "footage's container start offset."
+            if conform_on else
+            "auto_conform_smpte is OFF: smpte_in/smpte_out are the script's own times exactly as written and the "
+            "XML uses them as-is (whole nominal frames, no frame-rate correction, no footage offset)."
+        ) + " script_in/script_out are always the script's own times. in_frame/out_frame are exactly what the "
+            "XML will use. Times the editor typed or trimmed by hand are already included.",
         "masked_paragraphs": masked_lines,
         "aroll_manifest": aroll_manifest,
     }

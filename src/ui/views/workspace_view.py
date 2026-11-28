@@ -1,6 +1,7 @@
 import os
 import sys
 import re
+import shutil
 import uuid
 from typing import Optional, Dict, List, Tuple
 from PySide6.QtCore import Qt, Signal, QTimer
@@ -71,7 +72,7 @@ class WorkspaceView(QWidget):
         self.script_viewer.timestamp_clicked.connect(self._on_script_timestamp_clicked)
         self.script_viewer.add_note_requested.connect(self._on_add_custom_note)
         self.script_viewer.copy_feedback_requested.connect(self.copy_feedback_requested.emit)
-        self.script_viewer.save_docx_requested.connect(self._on_save_docx_requested)
+        self.script_viewer.save_requested.connect(self._on_save_requested)
         self.script_viewer.browser.verticalScrollBar().valueChanged.connect(self._on_script_scrolled)
         left_layout.addWidget(self.script_viewer, 1)
 
@@ -81,7 +82,7 @@ class WorkspaceView(QWidget):
         self.timeline_list = TimelineList(self)
         self.timeline_list.setMinimumWidth(285)
         self.timeline_list.item_checked_changed.connect(self._on_item_checked_changed)
-        self.timeline_list.item_timecode_changed.connect(self._on_item_timecode_changed)
+        self.timeline_list.item_times_edited.connect(self._on_item_times_edited)
         self.timeline_list.sync_script_requested.connect(self._on_sync_script_requested)
         self.timeline_list.copy_feedback_requested.connect(self.copy_feedback_requested.emit)
         self.timeline_list.open_settings_requested.connect(self.open_settings_requested.emit)
@@ -176,7 +177,25 @@ class WorkspaceView(QWidget):
             if uncached:
                 unfurl_engine.request_batch_unfurl(uncached, session_id=getattr(self, "_session_id", ""))
 
-    def load_document(self, doc: DocumentState, project_path: Optional[str] = None):
+    def backup_project_before_reset(self) -> str:
+        """Copies the current project file to '<project>.before-reimport.bak' (last one kept). Returns its path or ''."""
+        if not self.current_doc:
+            return ""
+        self.flush_save()
+        path = getattr(self, "current_project_path", "") or ""
+        if not path or not os.path.isfile(path):
+            return ""
+        bak = path + ".before-reimport.bak"
+        try:
+            shutil.copy2(path, bak)
+            return bak
+        except OSError:
+            return ""
+
+    def load_document(self, doc: DocumentState, project_path: Optional[str] = None, reset_script_state: bool = False):
+        """reset_script_state=True is Re-import: everything derived from the script (checks, trims, A-roll locks,
+        note/link checks, assembly, VO-vs-script diffs) is dropped and rebuilt from `doc`; footage links and the
+        VO transcript/review belong to the project, not the .docx, so they are kept."""
         self.current_doc = doc
         self.current_project_path = project_path or ""
         self._session_id = uuid.uuid4().hex
@@ -187,7 +206,21 @@ class WorkspaceView(QWidget):
         proj_path = self.current_project_path or project_manager.get_auto_project_path(doc.name)
         self.current_project_path = proj_path
         proj_data = project_manager.load_project(proj_path)
-        if proj_data:
+        if proj_data and reset_script_state:
+            from ...core.database import db
+            db.delete_overrides(doc.file_signature)
+            self.footage_folder = proj_data.footage_folder
+            self.linked_footage = getattr(proj_data, "linked_footage", {})
+            if getattr(proj_data, "vo_file_path", ""):
+                doc.vo_file_path = proj_data.vo_file_path
+            if getattr(proj_data, "vo_files", None):
+                doc.vo_files = list(proj_data.vo_files)
+            if getattr(proj_data, "vo_transcript_path", ""):
+                doc.vo_transcript_path = proj_data.vo_transcript_path
+            if getattr(proj_data, "vo_segments", None):
+                doc.vo_segments = list(proj_data.vo_segments)
+            self._save_auto_project()   # persist the wiped state now, or the old project comes back on next open
+        elif proj_data:
             checked_items_set = set(proj_data.checked_items)
             aroll_locks_map = getattr(proj_data, "aroll_locks", {}) or {}
             overrides_map = getattr(proj_data, "overrides", {}) or {}
@@ -233,7 +266,9 @@ class WorkspaceView(QWidget):
                         itm_id,
                         ov.get("start_tc") or ov.get("in_tc") or "",
                         ov.get("end_tc") or ov.get("out_tc") or "",
-                        ov.get("text")
+                        ov.get("text"),
+                        start_sec=ov.get("start_sec"),
+                        end_sec=ov.get("end_sec"),
                     )
             for k in proj_data.checked_notes:
                 doc.checked_notes[k] = True
@@ -690,6 +725,9 @@ class WorkspaceView(QWidget):
     def refresh_timecodes(self):
         """Refreshes all timeline card timecode displays when conforming toggle changes."""
         self.timeline_list.refresh_timecodes()
+        trimmer = getattr(self, "trimmer_window", None)
+        if trimmer is not None and hasattr(trimmer, "refresh_conform_display"):
+            trimmer.refresh_conform_display()
 
     def _on_script_timestamp_sync_clicked(self, tc: str, sync_id: int):
         conformed_tc, feedback = self._conform_timecode_for_script(tc, sync_id)
@@ -720,37 +758,35 @@ class WorkspaceView(QWidget):
         self.schedule_save()
         self._recompute_stats()
 
-    def _on_save_docx_requested(self, edited_blocks: list):
+    def _on_save_requested(self, edited_blocks: list):
         if not self.current_doc:
             return
 
         # Updates in-memory document blocks — project save file (.rainyproj) is the source of truth!
         self.current_doc.blocks = edited_blocks
         self.schedule_save()
-        self.copy_feedback_requested.emit("Saved to Project!")
+        self.copy_feedback_requested.emit("Saved")
 
-    def _on_item_timecode_changed(self, item_id: str, new_tc: str):
+    def _on_item_times_edited(self, item_id: str, in_sec: float, out_sec: float):
+        """A card's timestamp was edited by hand. What was typed is the truth: stored as exact script seconds in the
+        project file (never in the .docx), and shown in whatever form the auto-conform switch asks for."""
         if not self.current_doc:
             return
-
-        target_item = None
-        for item in self.current_doc.items:
-            if item.id == item_id:
-                target_item = item
-                break
-
-        if target_item:
-            from ...core.parser import process_time_span
-            s_tc, s_sec, e_tc, e_sec, dur_sec, dur_disp, _, _ = process_time_span(new_tc)
-            target_item.start_timecode = s_tc
-            target_item.start_seconds = s_sec
-            target_item.end_timecode = e_tc
-            target_item.end_seconds = e_sec
-            target_item.duration_seconds = dur_sec
-            target_item.duration_display = dur_disp
-            if self.current_doc.file_signature:
-                db.save_override(self.current_doc.file_signature, target_item.id, s_tc, e_tc)
-
+        target_item = next((i for i in self.current_doc.items if i.id == item_id), None)
+        if target_item is None:
+            return
+        from ...core import item_times
+        info = item_times.conform_info_for_item(target_item, getattr(self, "linked_footage", {}))
+        nominal = info.nominal if info else item_times.fallback_nominal()
+        item_times.apply_times_to_item(target_item, in_sec, out_sec, nominal)
+        if self.current_doc.file_signature:
+            db.save_override(
+                self.current_doc.file_signature, target_item.id, target_item.start_timecode, target_item.end_timecode,
+                start_sec=target_item.start_seconds, end_sec=target_item.end_seconds,
+            )
+        card = self.timeline_list.card_widgets.get(item_id)
+        if card is not None:
+            card.refresh_times()
         self.schedule_save()
         self._recompute_stats()
 
@@ -886,6 +922,7 @@ class WorkspaceView(QWidget):
         if action == "get_workspace_status":
             from ...core.vo_assembly import load_cut_model, review_status_payload
             from ...core.vo_engine import get_vo_manifest
+            from ...core.item_times import conform_is_on
             vo_manifest = get_vo_manifest(self.current_doc)
             vo_segs = getattr(self.current_doc, "vo_segments", []) or []
             locked_cnt = sum(1 for it in self.current_doc.items if getattr(it, "vo_status", "PENDING") == "LOCKED")
@@ -895,6 +932,7 @@ class WorkspaceView(QWidget):
                 "file_path": self.current_doc.file_path,
                 "file_signature": self.current_doc.file_signature,
                 "fps": fps,
+                "auto_conform_smpte": conform_is_on(),
                 "footage_folder": getattr(self, "footage_folder", ""),
                 "total_links": len(self.current_doc.links),
                 "linked_footage_count": len(linked_map),
@@ -1190,8 +1228,11 @@ class WorkspaceView(QWidget):
         # Update badge and values in TimelineList in memory
         card = self.timeline_list.card_widgets.get(item_id)
         if card:
-            if hasattr(card, "apply_timecode_override"):
-                card.apply_timecode_override(in_tc, out_tc)
+            live = getattr(getattr(self, "trimmer_window", None), "current_item", None)
+            if live is not None and getattr(live, "id", None) == item_id and hasattr(card, "refresh_times"):
+                card.refresh_times()      # the live trimmer already applied the exact seconds to this item
+            elif hasattr(card, "apply_timecode_override"):
+                card.apply_timecode_override(in_tc, out_tc)   # text only: parse it (HH:MM:SS:FF at the footage's base)
             else:
                 card._update_card_style()
         self._has_pending_trim_changes = True

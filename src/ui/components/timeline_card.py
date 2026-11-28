@@ -54,18 +54,23 @@ def measure_text_width(label: QLabel, *texts: str, pad: int = 2) -> int:
 
 
 class InlineTimecodeLabel(QLabel):
-    """Click to copy timecode with instant visual feedback."""
+    """Click to copy timecode with instant visual feedback. Right-click to edit it."""
     copied = Signal(str)
+    edit_requested = Signal()
 
     def __init__(self, text: str, font_size: int = 12, parent=None):
         super().__init__(text, parent)
         self.font_size = font_size
         self.setAlignment(Qt.AlignCenter)
         self.setCursor(QCursor(Qt.PointingHandCursor))
-        self.setToolTip("Click to copy timecode")
+        self.setToolTip("Click to copy timecode. Right-click to edit.")
         self._restore_style()
 
     def mousePressEvent(self, event):
+        if event.button() == Qt.RightButton:
+            self.edit_requested.emit()
+            event.accept()
+            return
         if event.button() == Qt.LeftButton:
             text_to_copy = self.text().strip()
             self.copied.emit(text_to_copy)
@@ -116,7 +121,7 @@ class InlineTimecodeLabel(QLabel):
 class TimelineCueCard(QFrame):
     """Native Fluent card with automatic hover styling and 1px subtle stroke."""
     item_checked_changed = Signal(str, bool)
-    item_timecode_changed = Signal(str, str)
+    item_times_edited = Signal(str, float, float)    # item id, new In seconds, new Out seconds (script time)
     sync_script_requested = Signal(int, str)
     copy_feedback_requested = Signal(str)
     card_target_clicked = Signal(str, object)
@@ -264,6 +269,7 @@ class TimelineCueCard(QFrame):
             self.start_btn.setFixedWidth(86)
             self.start_btn.setAlignment(Qt.AlignCenter)
             self.start_btn.copied.connect(self._on_start_timecode_copied)
+            self.start_btn.edit_requested.connect(self._on_edit_timestamp)
             wide_layout.addWidget(self.start_btn)
 
             dur_col = "#ef4444" if item.duration_seconds == 0 else "#38bdf8"
@@ -286,6 +292,7 @@ class TimelineCueCard(QFrame):
             self.end_btn.setFixedWidth(86)
             self.end_btn.setAlignment(Qt.AlignCenter)
             self.end_btn.copied.connect(self._on_end_timecode_copied)
+            self.end_btn.edit_requested.connect(self._on_edit_timestamp)
             wide_layout.addWidget(self.end_btn)
             self.tc_stack.addWidget(self.wide_widget)
 
@@ -315,6 +322,7 @@ class TimelineCueCard(QFrame):
             self.start_btn_c.setFixedWidth(tc_lbl_w)
             self.start_btn_c.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
             self.start_btn_c.copied.connect(self._on_start_timecode_copied)
+            self.start_btn_c.edit_requested.connect(self._on_edit_timestamp)
             compact_layout.addWidget(self.start_btn_c, 0, 1)
 
             compact_layout.addWidget(self.out_lbl, 1, 0)
@@ -323,6 +331,7 @@ class TimelineCueCard(QFrame):
             self.end_btn_c.setFixedWidth(tc_lbl_w)
             self.end_btn_c.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
             self.end_btn_c.copied.connect(self._on_end_timecode_copied)
+            self.end_btn_c.edit_requested.connect(self._on_edit_timestamp)
             compact_layout.addWidget(self.end_btn_c, 1, 1)
 
             self.tc_stack.addWidget(self.compact_widget)
@@ -343,6 +352,7 @@ class TimelineCueCard(QFrame):
             self.start_btn.setFixedWidth(86)
             self.start_btn.setAlignment(Qt.AlignCenter)
             self.start_btn.copied.connect(self._on_start_timecode_copied)
+            self.start_btn.edit_requested.connect(self._on_edit_timestamp)
             wide_layout.addWidget(self.start_btn)
 
             still_icon = IconWidget(FluentIcon.INFO, self.wide_widget)
@@ -393,16 +403,31 @@ class TimelineCueCard(QFrame):
         self.linked_footage = linked_footage or {}
         self.update_displayed_timecodes()
 
+    def resolved_times(self):
+        """This card's In/Out as the whole app sees them (see core/item_times.py)."""
+        from ...core import item_times
+        return item_times.resolve_item(self.item, self.linked_footage)
+
+    def _on_edit_timestamp(self):
+        """Right-click on a timestamp: edit what is shown; the result is saved as the truth (script seconds)."""
+        from .timestamp_edit_dialog import TimestampEditDialog
+        dlg = TimestampEditDialog(self.item, self.linked_footage, self.window())
+        if dlg.exec():
+            self.item_times_edited.emit(self.item.id, dlg.in_sec, dlg.out_sec)
+
+    def refresh_times(self):
+        """Redraws everything that shows this card's times after the item's seconds changed."""
+        if hasattr(self, "dur_lbl"):
+            self.dur_lbl.setText(f"DUR {int(round(self.item.duration_seconds))}s")
+        self.update_displayed_timecodes()
+        self._update_card_style()
+
     def update_displayed_timecodes(self):
-        """Updates the button labels and tooltips based on whether auto-conform is active and footage is linked."""
+        """Updates the button labels and tooltips from the shared timecode model (conformed, or script time)."""
         auto_on = self.is_auto_conform_active()
         footage_linked = self.has_linked_footage()
-
-        if auto_on and footage_linked:
-            smpte_start, _ = self.get_conformed_timecode(self.item.start_timecode)
-            display_start = smpte_start
-        else:
-            display_start = self.item.start_timecode
+        resolved = self.resolved_times()
+        display_start = resolved.shown_in
 
         if hasattr(self, 'start_btn') and self.start_btn:
             self.start_btn.setText(display_start)
@@ -410,11 +435,7 @@ class TimelineCueCard(QFrame):
             self.start_btn_c.setText(display_start)
 
         if not self.item.is_single and self.item.end_timecode:
-            if auto_on and footage_linked:
-                smpte_end, _ = self.get_conformed_timecode(self.item.end_timecode)
-                display_end = smpte_end
-            else:
-                display_end = self.item.end_timecode
+            display_end = resolved.shown_out
 
             if hasattr(self, 'end_btn') and self.end_btn:
                 self.end_btn.setText(display_end)
@@ -426,22 +447,20 @@ class TimelineCueCard(QFrame):
         self.update()
 
     def apply_timecode_override(self, in_tc: str, out_tc: str):
-        """Applies manual In/Out trim adjustment from the A-Roll Trimmer."""
-        from ...core.parser import process_time_span
-        self.item.start_timecode = in_tc
-        self.item.end_timecode = out_tc
-        start_tc, start_sec, end_tc, end_sec, dur_sec, dur_disp, _, _ = process_time_span(f"{in_tc} - {out_tc}")
-        self.item.start_seconds = start_sec
-        self.item.end_seconds = end_sec
-        self.item.duration_seconds = dur_sec
-        self.item.duration_display = dur_disp
-        dur_int = int(round(dur_sec))
-        dur_text = f"{dur_int}s"
-        dur_col = "#ef4444" if dur_sec == 0 else "#38bdf8"
-        if hasattr(self, 'dur_lbl'):
-            self.dur_lbl.setText(f"DUR {dur_text}")
-        self.update_displayed_timecodes()
-        self._update_card_style()
+        """Sets In/Out from script-time text (HH:MM:SS:FF at the footage's frame base) and redraws.
+
+        The A-roll trimmer applies exact seconds itself and only needs refresh_times(); this text entry point
+        is for callers that only have text."""
+        from ...core import item_times
+        from ...core.timecode_engine import parse_script_time
+        info = item_times.conform_info_for_item(self.item, self.linked_footage)
+        nominal = info.nominal if info else item_times.fallback_nominal()
+        in_sec = parse_script_time(in_tc, nominal)
+        out_sec = parse_script_time(out_tc, nominal)
+        if in_sec is None or out_sec is None:
+            return
+        item_times.apply_times_to_item(self.item, in_sec, out_sec, nominal)
+        self.refresh_times()
 
     def update_timecode_tooltips(self):
         if hasattr(self, 'item') and self.item:
@@ -900,7 +919,7 @@ class TimelineCueCard(QFrame):
 
     def _on_start_timecode_copied(self, _=None):
         raw_val = self.item.start_timecode or self.item.raw_timestamp
-        conformed, feedback = self.get_conformed_timecode(raw_val)
+        conformed, feedback = self._shown_for_copy(raw_val, start=True)
         safe_copy_to_clipboard(conformed)
         self.copy_feedback_requested.emit(feedback)
         sync_target = self.item.raw_timestamp if self.item.raw_timestamp else raw_val
@@ -908,11 +927,24 @@ class TimelineCueCard(QFrame):
 
     def _on_end_timecode_copied(self, _=None):
         raw_val = self.item.end_timecode
-        conformed, feedback = self.get_conformed_timecode(raw_val)
+        conformed, feedback = self._shown_for_copy(raw_val, start=False)
         safe_copy_to_clipboard(conformed)
         self.copy_feedback_requested.emit(feedback)
         sync_target = self.item.raw_timestamp if self.item.raw_timestamp else raw_val
         self.sync_script_requested.emit(self.item.sync_id, sync_target)
+
+    def _shown_for_copy(self, raw_val: str, start: bool):
+        """What goes on the clipboard: exactly what the card shows, plus the toast text."""
+        r = self.resolved_times()
+        shown = (r.shown_in if start else r.shown_out) or raw_val
+        if not r.conformed:
+            return shown, f"Copied: {shown}"
+        feedback = f"Copied: {shown} ({r.nominal} FPS"
+        if abs(r.offset_sec) > 0.05:
+            feedback += f", +{r.offset_sec:.2f}s offset"
+        if r.is_vfr:
+            feedback += ", VFR alert"
+        return shown, feedback + ")"
 
     def _on_meta_clicked(self, event):
         if event.button() == Qt.LeftButton:

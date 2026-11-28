@@ -580,16 +580,19 @@ def _count_lifetime_stats_once(file_name: str, doc: DocumentState) -> None:
         pass
 
 
-def parse_docx_file(file_path: str, progress_callback=None, previous_doc: Optional[DocumentState] = None) -> DocumentState:
+def parse_docx_file(file_path: str, progress_callback=None, previous_doc: Optional[DocumentState] = None, fresh: bool = False) -> DocumentState:
     """
     Parses a DOCX file using the authentic Python sidecar engine logic from the original React app.
     Extracts all run styling, font colors, headings, images, and correctly associates timestamps and links.
+
+    fresh=True is the "start from zero" parse used by Re-import: nothing from an earlier state (checks,
+    trims, ids) is reconciled in, so the result is exactly what the .docx says.
     """
     file_sig = compute_file_hash(file_path)
     file_name = os.path.basename(file_path)
 
-    existing_doc = previous_doc or db.get_document_by_signature(file_sig)
-    overrides = db.get_overrides(file_sig)
+    existing_doc = None if fresh else (previous_doc or db.get_document_by_signature(file_sig))
+    overrides = {} if fresh else db.get_overrides(file_sig)
 
     if progress_callback:
         progress_callback(10, "Opening document...")
@@ -1316,16 +1319,18 @@ class ParseWorkerSignals(QObject):
 
 class DocxParseWorker(QRunnable):
     """Zero-UI-Freeze Background Worker for parsing DOCX files."""
-    def __init__(self, file_path: str):
+    def __init__(self, file_path: str, fresh: bool = False):
         super().__init__()
         self.file_path = file_path
+        self.fresh = fresh
         self.signals = ParseWorkerSignals()
 
     def run(self):
         try:
             doc_state = parse_docx_file(
-                self.file_path, 
-                progress_callback=self.signals.progress.emit
+                self.file_path,
+                progress_callback=self.signals.progress.emit,
+                fresh=self.fresh,
             )
             self.signals.finished.emit(doc_state)
         except Exception as e:

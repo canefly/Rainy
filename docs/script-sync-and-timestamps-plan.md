@@ -1,0 +1,160 @@
+# Script sync, timestamps and VO split accuracy: causes and plan
+
+**Status (2026-11-28):** investigated by reading the code. **Phase 1 is built** (see below); the other phases are not started. Items marked *(to prove)* are read from the code but have not been reproduced; the first test of each phase proves or kills them.
+
+## Decisions made (owner, 2026-11-28)
+
+1. **The .docx is read-only input; the project file (`.rainyproj`) is the single source of truth.** Editing the script, a timestamp or any other data is saved to the project file and never written to the .docx. The "Export script to .docx" idea is dropped. `save_blocks_to_docx` / `update_timecode_in_docx` stay in `parser.py` for now but nothing in the app may call them.
+2. **Re-import / Refresh is a hard wall.** It wipes everything built from the script and recomputes it from the .docx. **Scope: script work only.** Wiped: cards, checked items, trims and timestamp edits, A-roll locks and the assembly, note and link checks, VO-vs-script diffs, any edits made to the script text. **Kept:** linked footage (folder + links) and the voiceover transcript + review decisions, because they do not come from the .docx.
+3. Still open: decision 2 and 3 below (which domain a timestamp edit changes; whether the XML needs the conform offset).
+
+## Decisions made, round 2 (owner, 2026-11-28)
+
+3. **A timestamp edit changes what the card shows, and what is typed is the truth.** The editor types the number they see (a Premiere timecode when auto-conform is on and footage is linked, the script's own time otherwise). It is converted back to exact script seconds, so the edit survives the switch being turned on or off later.
+4. **The auto-conform switch must reach the XML and the AI.** The AI is told whether it is on, and sees both numbers.
+5. **The A-roll refiner (trimmer) follows the same logic:** it shows the same form as the cards, and anything typed or trimmed in it is the truth.
+
+## Phase 2 status: built, XML offset NOT yet verified in Premiere
+
+What changed (code: `timecode_engine.py` "One timecode model", `item_times.py`, `timestamp_edit_dialog.py`):
+
+- **Exact seconds are the only stored time** (`ScriptItem.start_seconds` / `end_seconds`). The HH:MM:SS:FF text is derived (`apply_times_to_item` is the one way a card's times change). Overrides in the project file now carry `start_sec` / `end_sec`, so a reload can't drift. This fixes a real bug: the trimmer wrote frames at the file's rate, `parse_time_single` read them back as frames/30, and the XML read the same text as timeline-rate frames, so one trim could be understood three ways.
+- **One resolver** (`resolve_times`, `item_times.resolve_item`) gives cards, clipboard, trimmer, MCP and XML the same numbers. Not conformed: the script's own text (e.g. `20:52`). Conformed: a Premiere timecode from exact seconds.
+- **Right-click a card timestamp -> Edit timestamp.** Also right-click In / Out in the A-roll trimmer. The dialog says which form it is (Premiere timecode or script time). Bad input and Out-before-In are rejected. `TimelineCard.item_timecode_changed`, which nothing ever emitted, is replaced by `item_times_edited`.
+- **Trimmer** shows In / Out / playhead in the same form as the cards, redraws when the switch is flipped, and stores exact seconds. With conform off it now shows script time (it used to show an NTSC frame-counted timecode that differed from the card).
+- **MCP:** `get_workspace_status` and `get_masked_script_and_aroll` report `auto_conform_smpte` and a `timestamp_note`. Every A-roll cue has `smpte_in/out` (as the editor sees them), `script_in/out`, `conformed`, and `in_frame/out_frame` (exactly what the XML uses). Instructions (section F) tell the AI never to "correct" a time the editor set.
+- **XML bug found: NTSC drift.** The old exporter counted script seconds in *nominal* frames (24) while the timeline runs at 23.976. At 20:52 the clip started at frame 30048 (1253.25 s) instead of 30018 (1252.0 s): 1.25 s late, growing about 3.6 s per hour of footage.
+- **ONE switch, no hidden always-on fix (decided after review).** The drift correction is part of Auto-conform, not separate from it, so the editor can always get the writer's raw numbers back:
+  - **OFF:** cards, copy, trimmer, AI and XML all use the script writer's numbers exactly as written. In the XML, 20:52 is timecode 00:20:52:00 = frame 30048, as the old exporter did. No correction, no offset.
+  - **ON:** everything is corrected to match Premiere: cards show Premiere timecode, and the XML converts at the true frame rate (frame 30018) and adds the footage's container start offset (`start_time`). A camera's embedded timecode is deliberately NOT added (the XML's file entries have no source-timecode element, so adding it would move clips by hours).
+  - Code: `xml_exporter.item_source_frames`; the preferences caption states the same two sentences.
+
+**To verify before release (needs Premiere, not argument):**
+1. Switch ON, 23.976 footage: export an XML and check a clip at a late timestamp lands on the frame the card shows (Premiere timecode).
+2. Switch OFF: the same clip should land exactly on the number the script writer wrote (e.g. script 20:52 -> Premiere timecode 00:20:52:00).
+3. The offset: use a clip whose container `start_time` is not 0 (an audio pre-roll file) and check the clip lands right with the switch ON. If the offset is wrong, `xml_source_seconds` is the one place to change.
+4. Trimmer: play a cut, mark In, and confirm the number shown matches the card.
+
+Tests: `tests/test_timecode_model.py` (round trips, switch and footage, edit survives the switch, XML NTSC frames and offset, overrides keep seconds, right-click, edit dialog, trimmer, MCP on/off and edited times).
+
+## Phase 1 status: built
+
+- Script Save is honest: label **Save** / **Save \***, tooltip says the .docx is read-only; signal and handler renamed `save_requested` / `_on_save_requested` (`script_viewer.py`, `workspace_view.py`). Because the .docx is never written, the old "Save .docx" wording was simply wrong.
+- Re-import wall (`src/ui/components/reimport_wall.py`): both wipe buttons are disabled until a checkbox is ticked, Cancel is the focused default, and the file name is shown. Two ways forward: **Wipe and re-import** (the project's linked .docx) or **Choose another .docx...** (picker). With no linked file on disk the main button opens the picker.
+- Clean start: `parse_docx_file(..., fresh=True)` reconciles nothing from an earlier state; `WorkspaceView.load_document(..., reset_script_state=True)` drops script state, keeps footage and VO, and **saves the wiped state immediately** (otherwise the old project would come back on next open). `db.delete_overrides` forgets trims. A backup `<project>.before-reimport.bak` is written first (last one kept).
+- Single-flight parse: a second import while one runs is refused with a notice; a progress notice ("Reading script... N%") is shown from the worker's progress signal and always cleared on finish or error. This is the fix for the "Not Responding" stacking.
+- Tests: `tests/test_reimport_wall.py` (parser reset, wall dialog, single-flight, cancel changes nothing, confirm wipes/keeps correctly, Save label).
+- Known, unrelated: `tests/test_ui_integration.py::test_timeline_card_responsive_domain` fails on a clean checkout too (card width layout).
+
+Seven reports came in. They collapse into **four root causes**.
+
+| # | Report | Root cause |
+|---|---|---|
+| 1 | Button says "Save .docx" but saves to the project | A |
+| 2 | Re-import / Refresh never asks refresh vs pick a new file | B |
+| 3 | Clicking Refresh repeatedly stacks parses and freezes the UI | B |
+| 4 | Can't right-click a card timestamp to edit; auto-conform "bumps numbers" | C |
+| 5 | Editing a timestamp in the script panel doesn't change the card | A + C |
+| 6 | Turning auto-conform off changes nothing for the AI / XML | C |
+| 7 | A-roll sometimes lands on the wrong clip | D |
+
+---
+
+## A. The script text and the cards are two copies that nothing keeps in sync
+
+- `ScriptViewer` edit mode edits `doc.blocks` (the text). The cards are `doc.items`, which are built **only inside `parse_docx_file`** (`src/core/parser.py`, `process_match`). Nothing rebuilds items from edited blocks.
+- The save handler `_on_save_docx_requested` (`src/ui/views/workspace_view.py:723`) does `self.current_doc.blocks = edited_blocks` and `schedule_save()`. It never touches the .docx and never touches items. Its own comment says the `.rainyproj` is the source of truth.
+- So the label "Save .docx" (`script_viewer.py:1045`, `:1409`, `:1431`, `:1544`, context menu `:2401`) is simply wrong, and a timestamp typed in the script text changes text only.
+- `save_blocks_to_docx` and `update_timecode_in_docx` exist (`parser.py:1150`, `:1235`) but **are only called from tests**. The app can write a .docx; no button uses it.
+- Opposite direction, same gap: trimmer edits go to a SQLite override + the card, never into the script text.
+- On re-parse, a saved override **wins over the script text** (`parser.py:854`, `:999`). So even a refresh that re-reads a corrected timestamp from the .docx can silently keep the old trimmed value, with nothing showing the two disagree.
+
+## B. Re-import is one hard-wired path with no guard
+
+- `_on_menu_reimport_script` (`src/ui/window.py:885`): if the stored `file_path` still exists it **re-parses it immediately**; the picker only appears if the path is missing. So "pick a different .docx" is impossible while the old file exists.
+- `load_docx_file` (`window.py:810`) starts a `DocxParseWorker` every call. There is no "already parsing" flag, the worker's `progress` signal is **not connected** (so no UI at all while it runs), and each finished parse runs `_on_parse_finished` -> `workspace_view.load_document` on the UI thread (rebuilds cards, starts link unfurl). N clicks = N parses and N heavy loads back to back = "Not Responding".
+- Re-import calls `DocxParseWorker(file_path)` **without `previous_doc`**. `parse_docx_file` then looks the old state up by the **new file hash** (`parser.py:591`). If the .docx changed, the hash changed, so checked boxes, link checks and trim overrides (keyed by the old signature) are not found. The menu text and docstring promise they are preserved. *(to prove: change one word in a test .docx, re-import, see what survives.)*
+
+## C. "Which timestamp is this?" has no single answer
+
+There are three different things all called the timestamp:
+
+| Domain | What it is | Where it lives |
+|---|---|---|
+| **Script** | What the writer typed: Drive player elapsed time (PTS) | `ScriptItem.raw_timestamp`, `start_timecode`/`end_timecode` (after override) |
+| **Media** | Seconds into the actual file, at the file's frame rate | derived on the fly |
+| **Premiere TC** | Script time + container `start_time` + embedded camera TC, at the file's fps ("conformed") | derived in `timecode_engine.conform_timestamp_for_clip` |
+
+What actually happens today:
+
+- Conform is a **display and clipboard feature only**. It runs in `TimelineCard.get_conformed_timecode` and `WorkspaceView._conform_timecode_for_script`, behind the `auto_conform_smpte` setting. The stored item never changes.
+- **The XML exporter and the MCP never call conform.** `xml_exporter.py` (`:112`, `:192`) and `vo_engine.py:1039-1058` turn `item.start_timecode` straight into frames. The MCP cue field is named `smpte_in` and the tool description says "conformed", but it is the raw script value. Result: **toggling auto-conform cannot change what the AI or the XML sees**, which is exactly what the AI told you. It is also why the AI can't tell which one it has.
+- The trimmer writes **player time into the script field**: `_commit_trim` does `item.start_timecode = format_smpte(player seconds, fps)` (`aroll_trimmer_window.py:1381`). So one field mixes a script-domain value (from the .docx) and a media-domain value (from the trimmer). If conform then adds container offset on top, a trimmed card can be shifted twice. This is the "auto conform just bumps up the numbers" feeling. *(to prove: use a clip whose container start_time is not 0, trim, toggle conform, compare the copied TC.)*
+- There is **no card timestamp editor**. `TimelineCard.item_timecode_changed` (`timeline_card.py:119`) is wired through `timeline_list` to `_on_item_timecode_changed` but **nothing ever emits it**. No right-click menu exists on cards. The only place timestamps change is the trimmer's Mark In/Out.
+- So "if I right-click and edit with auto-conform on, which one am I editing?" has no defined answer because the feature isn't built. It must be defined before it is built (decision 2 below).
+
+## D. A-roll lands on the wrong clip: the AI can't see where a merged line could be cut
+
+What already exists (good, keep it):
+- Whisper runs with **word timestamps** (`vo_engine.py:807`), so per-word times are already captured. **No second transcription engine is needed.**
+- Silence detection builds speech islands, and `split_segments_at_long_gaps` (`vo_islands.py:277`) splits a Whisper line where a **sentence-ending word** is followed by silence >= `split_gap_s` (0.70 s).
+- `cut_points` give the AI valid spots, but only **between lines**, plus `gap` points flagged `mid_line`.
+
+Where it breaks (matches your suspicion):
+1. The split needs **both** punctuation (`_SENTENCE_END`) and a >= 0.70 s silence. Two short sentences with a 0.3 s pause, or Whisper dropping the period, stay one line.
+2. Two sentences separated only by a breath inside one island stay one line. The `breath` cut point is only created **between two existing lines** (`vo_assembly.py:139`), so a merged line has none.
+3. `get_vo_segments` sends `slim_segments`, which **strips `words`** (`vo_islands.py:439`). For a `mid_line` gap the AI gets a time but not which words are before/after it.
+4. Locks without a valid `after_segment_id` are snapped to the nearest cut point (`snap_cut`). Inside a merged line the nearest point is a different line's edge, so the clip lands on the wrong clip. This is the symptom you saw.
+
+Your preference (trust the silence detector over Whisper) is already the project's rule ("Whisper decides the words, the waveform decides the cuts"). The gap is just that sub-line cut candidates never reach the AI.
+
+---
+
+## Decisions needed from you (these change the build)
+
+1. ~~What should "Save" do in script edit mode?~~ **Decided:** project file only, the .docx is never written (see Decisions made).
+2. **Which domain does a timestamp edit change?** Recommended: you edit **what the card shows** (conformed if conform is on and footage is linked, else script time). The app converts it back to the stored script value, so the edit survives toggling conform. The card shows a small "edited" marker with a reset to the script value.
+3. **Does the XML need the conform offset?** The XML stores in/out relative to the file, and Premiere applies the file's own start timecode, so raw may be correct for XML while conform is correct for typing into Premiere's source monitor. **This must be tested in Premiere, not argued:** one clip with a non-zero container start_time, export, open, compare. Phase 0 includes that experiment; the answer decides whether the XML changes at all.
+
+## Plan
+
+Phases are ordered so each ships alone and nothing is rebuilt on a guess. Every phase ends with tests in `tests/` and a status line here.
+
+### Phase 1: make re-import safe (cause B, fast win) **BUILT, see "Phase 1 status". Step 3 below was replaced by the hard-wall decision: a re-import now resets instead of carrying state over.**
+1. **Single-flight parse:** `_parsing` flag in `window.py`; a second request while parsing is ignored with a one-line toast. Disable the menu item and show an in-app progress state, wired to the worker's `progress` signal. Move the heavy part of `_on_parse_finished` so a second parse can never queue behind the first.
+2. **Ask first:** the menu entry becomes two choices: **Refresh from linked file** (re-parse the stored path) and **Choose a different .docx...** (file picker). Hide Refresh when the stored path is gone.
+3. **Keep your work across a changed file:** pass the current doc as `previous_doc` and migrate the signature (`db.migrate_document_signature`) so checks, link checks and trim overrides carry over. The reconcile logic in `parse_docx_file` already matches items by sync_id/timecode/meta; it just never receives the old state.
+4. Tests: second click while parsing starts no second worker; changed-hash re-import keeps checked state and overrides; picking a new file loads that file.
+
+### Phase 2: one timecode model (cause C, the foundation)
+1. Add one function in `timecode_engine.py`, for example `resolve_item_times(item, footage_info, fps)`, returning `{script_in/out, media_in/out_sec, media_in/out_frames, premiere_tc_in/out, conformed: bool, source: "script"|"trim"}`. Cards, clipboard copy, MCP and XML **all** call it. No other place converts.
+2. Stop mixing domains: store trims as an explicit `trim_in/trim_out` (media domain) next to the untouched `script_*` values, instead of overwriting `start_timecode`. Existing overrides are migrated on load.
+3. Run the **Premiere experiment** (decision 3). Based on the result, either keep XML on media time (and label it) or apply the conform offset in the XML.
+4. MCP: `get_masked_script_and_aroll` and `get_workspace_status` report `script_in/out`, `premiere_tc_in/out`, and `times_used_for_xml` explicitly, and the description stops calling the raw value "conformed". The auto-conform setting is documented as display and copy only, unless the experiment says otherwise.
+5. Tests: same item gives the same numbers on card, clipboard, MCP and XML; toggling conform changes display and copy only (or the XML, if decision 3 says so, but then visibly).
+
+### Phase 3: one edit path, and keep script and cards in sync (cause A + C)
+1. **Card timestamp editing:** right-click a card timestamp (and double-click) -> "Edit timestamp...", plus numeric In/Out entry in the trimmer's Edit mode. This finally gives `item_timecode_changed` an emitter. Applies decision 2. Edits write the trim override, update the card and the displayed conformed value, and mark the card "edited" with reset.
+2. **Script text -> cards:** on Save in edit mode, re-derive items from the edited blocks (reuse the item extraction in `parse_docx_file` as a function over blocks, with the same reconcile), then refresh cards. Timestamps typed in the script now show on the card.
+3. **Cards -> script text (optional, behind a setting):** when you trim or edit a card, offer to write the new value back into the script paragraph so the script reads what you decided. Default off.
+4. **Conflict rule made visible:** if an override disagrees with the script text, the card shows both (script value in the tooltip, "edited" marker) instead of silently preferring one.
+5. ~~Save button~~ done in Phase 1 (labels renamed, project-only, no .docx export).
+6. Tests: script edit -> card updates; card edit -> survives conform toggle and re-import; label and tooltip tests.
+
+### Phase 4: AI sees every possible cut inside a line (cause D)
+Principle kept: **the silence detector produces the candidates, Whisper only labels them, the AI only picks.**
+1. **Sub-line cut candidates in the engine.** For every Whisper line, find every silence (speech island boundary, or a quiet dip >= `candidate_gap_s`, around 0.12-0.15 s) that falls between two words, using the word times already in the transcript JSON. Output as `internal_cuts` on the line: `{id, after_word_index, text_before_tail, text_after_head, silence_sec, global_time, kind: gap|breath, strength}`.
+2. **Loosen the automatic split, but safely.** Keep the current rule (punctuation + 0.70 s) as the default. Add a second pass that can split without punctuation when the silence is clearly a sentence boundary (long relative to that speaker's in-sentence gaps). Both settings surface in Review so you can tune them.
+3. **Give the AI the data.** `get_vo_segments` adds `internal_cuts` to each line (small: a few entries per line, not the thousands of word dicts that `slim_segments` exists to avoid). New on-demand tool `get_vo_words(segment_id)` returns the words with global times and the silence after each, for the rare line that needs it.
+4. **Lock by candidate, not by guess.** `simulate_aroll_lock` accepts `after_cut_id` (an `internal_cuts` id). It resolves to exact times from the waveform, validated. If the AI gives only seconds inside a merged line, the lock is **flagged** (`snapped_cuts` with distance) and, if it would have to move more than a threshold, reported instead of silently landing on a neighbour.
+5. **Script-guided check:** after assembly, the export reports for each A-roll the script paragraph before/after and the VO words on each side of the chosen cut, so a wrong placement is readable ("cut after 'bubble.' before 'We then...'") rather than only a number. This is the trust part.
+6. Tests with generated audio: two sentences separated by a 0.25 s pause and a breath-only join must yield cut candidates; a lock by `after_cut_id` lands exactly; a seconds-only lock inside a merged line is flagged.
+7. Update `docs/vo-pipeline.md` (built-vs-not status) and the MCP instructions.
+
+### Phase 5: release
+Version bump, full Nuitka build, installer, test on a clean machine (the last releases showed compiled builds break things the source run hides), publish through the usual steps. Phase 1 can ship alone as a patch if you want the freeze fix out first.
+
+## Not done / risks
+- Nothing in this plan has been run; the *(to prove)* items are the first tests.
+- Phase 2 touches how overrides are stored; it needs a one-way migration and a backup of the project file first.
+- Phase 4's candidate threshold is a tuning question and needs your real VO files to set well.

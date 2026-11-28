@@ -19,6 +19,8 @@ from qfluentwidgets import (
 from ...core.models import ScriptItem
 from ...core.database import db
 from ...core.parser import format_smpte, parse_time_single, process_time_span
+from ...core import item_times
+from ...core.timecode_engine import apply_times_to_item, conform_info_from_probe, conform_seconds, format_script_time
 from ...core.engine_manager import is_mpv_available
 from ...core.video_engine import MpvPlayer
 from ...core.logger import get_logger
@@ -748,6 +750,18 @@ class TimecodeScrubBar(QWidget):
             self.update()
 
 
+class _EditableTimeLabel(QLabel):
+    """A time readout you can right-click to type a new value."""
+    edit_requested = Signal()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.RightButton:
+            self.edit_requested.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
 class ARollTrimmerWindow(QWidget):
     """
     Floating, modeless Source Monitor window for precision A-Roll cut re-trimming.
@@ -932,9 +946,10 @@ class ARollTrimmerWindow(QWidget):
 
         in_bracket_lbl = QLabel("[", self)
         in_bracket_lbl.setStyleSheet(bracket_style)
-        self.in_tc_lbl = QLabel("00:00:00:00", self)
+        self.in_tc_lbl = _EditableTimeLabel("00:00:00:00", self)
         self.in_tc_lbl.setStyleSheet(val_style)
-        self.in_tc_lbl.setToolTip("In point")
+        self.in_tc_lbl.setToolTip("In point. Right-click to type a time.")
+        self.in_tc_lbl.edit_requested.connect(self._edit_in_out_by_typing)
         tc_bar.addWidget(in_bracket_lbl)
         tc_bar.addWidget(self.in_tc_lbl)
 
@@ -953,9 +968,10 @@ class ARollTrimmerWindow(QWidget):
         tc_bar.addStretch(1)
 
         # Right: OUT
-        self.out_tc_lbl = QLabel("00:00:00:00", self)
+        self.out_tc_lbl = _EditableTimeLabel("00:00:00:00", self)
         self.out_tc_lbl.setStyleSheet(val_style)
-        self.out_tc_lbl.setToolTip("Out point")
+        self.out_tc_lbl.setToolTip("Out point. Right-click to type a time.")
+        self.out_tc_lbl.edit_requested.connect(self._edit_in_out_by_typing)
         out_bracket_lbl = QLabel("]", self)
         out_bracket_lbl.setStyleSheet(bracket_style)
         tc_bar.addWidget(self.out_tc_lbl)
@@ -1215,9 +1231,13 @@ class ARollTrimmerWindow(QWidget):
             overrides = db.get_overrides(self.doc_signature)
             if item.id in overrides:
                 ov = overrides[item.id]
-                s_tc, s_sec, e_tc, e_sec, _, _, _, _ = process_time_span(f"{ov.get('start_tc', '')} - {ov.get('end_tc', '')}")
-                in_sec = s_sec
-                out_sec = e_sec
+                if ov.get("start_sec") is not None and ov.get("end_sec") is not None:
+                    in_sec = float(ov["start_sec"])
+                    out_sec = float(ov["end_sec"])
+                else:
+                    s_tc, s_sec, e_tc, e_sec, _, _, _, _ = process_time_span(f"{ov.get('start_tc', '')} - {ov.get('end_tc', '')}")
+                    in_sec = s_sec
+                    out_sec = e_sec
 
         self._in_seconds = in_sec
         self._out_seconds = out_sec
@@ -1375,12 +1395,10 @@ class ARollTrimmerWindow(QWidget):
         new_out_tc = format_smpte(self._out_seconds, self._nominal_fps)
         dur = max(0.0, self._out_seconds - self._in_seconds)
 
-        # 1. Update in-memory item (Zero lag 60+ FPS)
-        self.current_item.start_seconds = self._in_seconds
-        self.current_item.end_seconds = self._out_seconds
-        self.current_item.start_timecode = new_in_tc
-        self.current_item.end_timecode = new_out_tc
-        self.current_item.duration_seconds = dur
+        # 1. Update in-memory item (Zero lag 60+ FPS): exact seconds are the truth, the text is derived from them
+        info = conform_info_from_probe(self.probed_media)
+        nominal = info.nominal if info else max(1, int(round(self._nominal_fps)))
+        apply_times_to_item(self.current_item, self._in_seconds, self._out_seconds, nominal)
 
         # 2. Update HUD and scrubber
         self._update_in_out_displays()
@@ -1394,7 +1412,7 @@ class ARollTrimmerWindow(QWidget):
         # 4. Defer persistence: Record in pending overrides for batch flush on window exit/close
         if not hasattr(self, "_pending_overrides"):
             self._pending_overrides = {}
-        self._pending_overrides[self.current_item.id] = (new_in_tc, new_out_tc)
+        self._pending_overrides[self.current_item.id] = (new_in_tc, new_out_tc, self._in_seconds, self._out_seconds)
 
     def flush_trim_overrides(self):
         """Batch-persists any pending trim modifications to SQLite when exiting trimmer."""
@@ -1408,19 +1426,21 @@ class ARollTrimmerWindow(QWidget):
         if self.current_item:
             cur_in_tc = format_smpte(self._in_seconds, self._nominal_fps)
             cur_out_tc = format_smpte(self._out_seconds, self._nominal_fps)
-            self._pending_overrides[self.current_item.id] = (cur_in_tc, cur_out_tc)
+            self._pending_overrides[self.current_item.id] = (cur_in_tc, cur_out_tc, self._in_seconds, self._out_seconds)
 
         if not self._pending_overrides:
             return
 
-        for item_id, (in_tc, out_tc) in list(self._pending_overrides.items()):
+        for item_id, vals in list(self._pending_overrides.items()):
+            in_tc, out_tc = vals[0], vals[1]
+            in_s, out_s = (vals[2], vals[3]) if len(vals) >= 4 else (None, None)
             dur = 0.0
             try:
                 from ...core.timecode import timecode_to_seconds
                 dur = max(0.0, timecode_to_seconds(out_tc, self._nominal_fps) - timecode_to_seconds(in_tc, self._nominal_fps))
             except Exception:
                 pass
-            db.save_override(self.doc_signature, item_id, in_tc, out_tc)
+            db.save_override(self.doc_signature, item_id, in_tc, out_tc, start_sec=in_s, end_sec=out_s)
             logger.info("Persisted trim card '%s' -> %s - %s (%.2fs)", item_id, in_tc, out_tc, dur)
         self._pending_overrides.clear()
 
@@ -1617,15 +1637,49 @@ class ARollTrimmerWindow(QWidget):
         self._out_seconds = sec
         self._commit_trim()
 
+    def _conform_info(self):
+        """ConformInfo for the loaded clip when auto-conform is on, else None (shown time == script time)."""
+        if not item_times.conform_is_on():
+            return None
+        return conform_info_from_probe(getattr(self, "probed_media", None))
+
+    def _shown_tc(self, sec: float) -> str:
+        """A time as the editor should see it: Premiere timecode when conforming, else plain timecode."""
+        info = self._conform_info()
+        if info is not None:
+            return conform_seconds(sec, info)
+        # Not conforming: the script's own time, the same form the cards show when conform is off
+        probed_info = conform_info_from_probe(getattr(self, "probed_media", None))
+        nominal = probed_info.nominal if probed_info else max(1, int(round(self._nominal_fps)))
+        return format_script_time(sec, nominal)
+
     def _update_smpte_display(self, sec: float):
-        tc = format_smpte(sec, self._nominal_fps)
-        self.smpte_hud_lbl.setText(tc)
+        self.smpte_hud_lbl.setText(self._shown_tc(sec))
 
     def _update_in_out_displays(self):
-        in_tc = format_smpte(self._in_seconds, self._nominal_fps)
-        out_tc = format_smpte(self._out_seconds, self._nominal_fps)
-        self.in_tc_lbl.setText(in_tc)
-        self.out_tc_lbl.setText(out_tc)
+        self.in_tc_lbl.setText(self._shown_tc(self._in_seconds))
+        self.out_tc_lbl.setText(self._shown_tc(self._out_seconds))
+
+    def refresh_conform_display(self):
+        """Auto-conform was switched: redraw In / Out / playhead in the new form."""
+        self._update_in_out_displays()
+        self._update_smpte_display(getattr(self, "_smooth_playhead_pos", self._in_seconds))
+
+    def _edit_in_out_by_typing(self):
+        """Right-click on In / Out: type the times you see. What you type is the truth (converted to script seconds)."""
+        if not self.current_item:
+            return
+        from .timestamp_edit_dialog import TimestampEditDialog
+        footage = {lk: self.current_file for lk in (self.current_item.links or [])} if self.current_file else {}
+        dlg = TimestampEditDialog(self.current_item, footage, self)
+        if not dlg.exec():
+            return
+        self._push_undo()
+        self._in_seconds = dlg.in_sec
+        self._out_seconds = max(dlg.out_sec, dlg.in_sec + (1.0 / max(1.0, self._nominal_fps)))
+        self._commit_trim()
+        if self.player:
+            self.player.seek(self._in_seconds, exact=True)
 
     def _on_anchor_dropdown_changed(self, text: str):
         if "Playhead" in text:
