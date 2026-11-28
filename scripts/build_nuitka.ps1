@@ -115,6 +115,7 @@ $psi.UseShellExecute = $false
 $psi.CreateNoWindow = $true
 $psi.RedirectStandardInput = $true
 $psi.RedirectStandardOutput = $true
+[Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)  # Process uses this for stdin: no BOM, whatever the console code page is
 $psi.EnvironmentVariables["KNOT_MCP_PIPE"] = "knot-build-check-" + $PID
 $McpProc = [System.Diagnostics.Process]::Start($psi)
 $InitBytes = [System.Text.Encoding]::UTF8.GetBytes($InitMsg)
