@@ -30,6 +30,7 @@ This page is only the overview. The rules live in the guides: call `get_guide` w
 
 ## Non-negotiables (always, whatever the task)
 - Never read the .docx, and never write regex or word-overlap scripts to align speech. Use the tool payloads and your own judgement.
+- The script and the VO rarely match word for word (rewording, freestyle, ad-libs). Match by meaning: A-Roll goes where the script's point ends, however the narrator said it.
 - Read the footage (`get_footage_details`) before you lock cards or export. Never assume a file's length or format.
 - The sequence is always 30 fps, 1920x1080, square pixels, progressive, 48 kHz. Leave `fps` unset unless the editor asks for another rate.
 - Whatever the editor typed or trimmed by hand is the truth. Never "correct" their times.
@@ -44,8 +45,7 @@ This page is only the overview. The rules live in the guides: call `get_guide` w
 | `get_workspace_status` | Project snapshot: document, footage links, VO, lock status, sequence settings, Auto-Conform on/off. |
 | `get_footage_details` | Reads every linked footage file itself: real length, fps, size, audio, where each cut lands, every problem. Call before locking or exporting. |
 | `get_masked_script_and_aroll` | Numbered script paragraphs `[P0..Pn]` with A-Roll tokens, plus the A-Roll manifest (timecodes, bound file, footage facts). |
-| `get_vo_segments` | Whisper VO lines (waveform-snapped), `cut_points` (valid A-Roll spots between lines), `internal_cuts` (valid spots inside a line), and the two clocks. |
-| `get_vo_words` | All words of ONE VO line with times, the silence after each, and its cut candidates. Rare: only when `internal_cuts` is not enough. |
+| `get_vo_segments` | Whisper VO lines (waveform-snapped), `cut_points` (valid A-Roll spots between lines), `internal_cuts` (valid spots inside a line, from the waveform), and the two clocks. |
 | `apply_script_vo_highlight` | Shows what the narrator actually said as colored overlays in the script viewer. |
 | `simulate_aroll_lock` | Locks and checks off A-Roll cards, saving where each plays in the VO. |
 | `trigger_xml_export` | Exports the 3-track Premiere XML and reports what it did. |
@@ -64,6 +64,15 @@ This page is only the overview. The rules live in the guides: call `get_guide` w
 4. **Lock every A-Roll card** with `simulate_aroll_lock`.
 5. **Export** with `trigger_xml_export` (guide `xml-export`).
 6. **Skipped VO review:** if `get_workspace_status` or `trigger_xml_export` reports `open_review_flags > 0`, tell the editor in **one line** (use `review_note`) and export anyway. Never ask for confirmation about it: undecided review items simply keep their audio.
+
+## The rule behind every placement: meaning, not words
+You compare the raw script (what the writer planned) with the VO transcript (what the narrator actually said). They will differ: rewording, freestyle, ad-libs, a dropped or added sentence, a retake. **The A-Roll placement does not change because of that.**
+- The script says where an A-Roll plays: after a certain point it makes. Find where the narrator **finished that same point** and lock there, even if the words are different or the order inside the point moved.
+- Never require matching words, and never leave an A-Roll unplaced because its exact sentence is not in the VO. Look for the point, not the sentence.
+- An ad-lib or lead-in belongs to the side it was spoken on: the A-Roll goes after the narrator has finished the point, including any ad-lib that is part of finishing it.
+- When the point ends in the middle of a merged line, pick the matching dip in `internal_cuts` by meaning (guide `vo-clips`).
+- If the narrator skipped a point entirely, there is nothing to place the A-Roll against: tell the editor, do not invent a spot.
+- This is why a regex or word-overlap script is forbidden: only reading the meaning gets this right.
 
 ## A. The MCP paragraph principle (do NOT read `.docx` files)
 - Rainy has already parsed the document into numbered paragraphs `[P0]..[P_N]`.
@@ -116,12 +125,13 @@ The VO audio is already cut mechanically, before you do anything:
   - `start` / `end`: before the first or after the last VO clip.
   Each has `after_segment_id` (the line spoken just before it) and `gap_sec`. A line's `gap_after_sec` tells you how much silence follows it.
   A gap with `mid_line: true` is a pause **inside** one line (the line carries on after it). Only use it when the script really cuts mid-sentence; `after_segment_id` on a lock always means after the **whole** line.
-- **Cuts inside a line (`internal_cuts`).** Whisper sometimes merges two sentences into one line, and then "after the line" is too coarse. A line that has pauses inside it carries `internal_cuts`: each is `{id, text_before, text_after, silence_sec, boundary, global_time}`.
-  - `text_before` / `text_after` are the few words either side of the pause. `boundary` says what the word before it is: `sentence` (ends a sentence), `clause` (comma, colon), or `pause` (just a pause, mid-phrase).
+- **Cuts inside a line (`internal_cuts`).** Whisper sometimes merges two sentences into one line, and then "after the line" is too coarse. Rainy finds the quiet dips inside each line from the audio waveform (never from Whisper's word times). A line that has such a dip carries `internal_cuts`: each is `{id, text_before, text_after, silence_sec, boundary, global_time}`.
+  - `source` says how the dip was found: `audio` (the waveform: exact) or `whisper` (the audio could not be measured, so Rainy fell back to the gaps between Whisper's words: rougher, trust it less and say so to the editor).
+  - `silence_sec` and `global_time` (for `source: audio`) come from the waveform and are exact. `text_before` / `text_after` are only labels: the few words Whisper heard next to the dip (empty when none is near). `boundary` says what the word before it is: `sentence` (ends a sentence), `clause` (comma, colon), or `pause` (mid-phrase).
+  - A label can be a little off, because Whisper's word placement is rough. If two dips look alike, compare `silence_sec` and `global_time` with the neighbouring lines, and tell the editor when you are unsure.
   - When the script puts A-Roll in the middle of a line, lock with `after_cut_id` (the id) instead of `after_segment_id`. Choose by the WORDS: the narration the A-Roll follows ends at `text_before`, the next begins at `text_after`. Never guess a time inside a line.
   - A line with no `internal_cuts` has no safe spot inside it. Lock after the whole line (`after_segment_id`) or before the next one.
   - `after_segment_id` always means after the **whole** line, even when the line has internal cuts.
-  - `get_vo_words(segment_id)` lists every word of one line with its time and the silence after it, for the rare line where the few words of context are not enough.
 - **Snapping:** on export every lock time is snapped to the nearest cut point (a time inside a line snaps to the nearest internal cut, not to a neighbouring line's edge), so A-Roll can never split a word. Moved locks are listed in `snapped_cuts`; if one moved more than ~1 s, you probably picked the wrong line: re-check it against the script.
 - **Review decisions** (duplicate takes, false starts, wordless sounds) are the editor's, made in the Review tab. Dropped audio is already gone from the VO clips. Do not try to re-decide them.
 

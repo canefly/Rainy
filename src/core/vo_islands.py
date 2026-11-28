@@ -47,7 +47,7 @@ class DetectionSettings:
     post_roll_s: float = 0.08    # handle kept after an island's last sound (decay/breath tail)
     split_gap_s: float = 0.70    # split a Whisper segment at a silence this long after a sentence end
     word_tolerance_s: float = 0.50  # how far a Whisper word time may sit from its island
-    candidate_gap_s: float = 0.15   # a pause this long between two words of one line is a cut candidate for the AI
+    candidate_gap_s: float = 0.15   # a quiet dip this long inside one line (from the waveform) is a cut candidate for the AI
 
     def to_dict(self) -> Dict[str, float]:
         return {k: float(v) for k, v in asdict(self).items()}

@@ -1090,23 +1090,6 @@ class WorkspaceView(QWidget):
                 "segments": filtered,
             }
 
-        elif action == "get_vo_words":
-            from ...core.vo_assembly import load_cut_model
-            from ...core.vo_engine import load_vo_transcript_json
-            from ...core.vo_inner_cuts import line_words
-            from ...core.vo_islands import DetectionSettings
-            path = getattr(self.current_doc, "vo_transcript_path", "") or ""
-            manifest = load_vo_transcript_json(path) if path else None
-            if not manifest:
-                return {"error": "No VO transcript is loaded, so there are no words to show."}
-            model = load_cut_model(self.current_doc)
-            gap = DetectionSettings.from_dict(manifest.get("detection")).candidate_gap_s
-            seg_id = params.get("segment_id")
-            if seg_id is None:
-                return {"error": "segment_id is required (a line id from get_vo_segments)."}
-            reply = line_words(manifest, int(seg_id), model.points if model else [], gap)
-            return reply or {"error": f"No VO line with id {seg_id}."}
-
         elif action == "apply_script_vo_highlight":
             diffs_list = params.get("diffs") or []
             if not hasattr(self.current_doc, "vo_block_diffs") or self.current_doc.vo_block_diffs is None:

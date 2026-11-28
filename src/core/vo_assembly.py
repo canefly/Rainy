@@ -148,10 +148,10 @@ def cut_points(manifest: Dict[str, Any], clips: List[Dict[str, Any]]) -> List[Di
     end = clips[-1]["global_out"]
     pts.append({"kind": "end", "cut_after_sec": round(end, 3), "resume_sec": round(end, 3),
                 "after_segment_id": last_seg_before(end), "gap_sec": 0.0})
-    # Pauses INSIDE a line (a merged line has no gap or breath between lines to cut at): named candidates, so a lock
-    # time that falls inside such a line snaps to one of them instead of a neighbouring line's edge.
+    # Quiet dips INSIDE a line, found from the waveform (a merged line has no gap or breath between lines to cut at):
+    # named candidates, so a lock time inside such a line snaps to one of them, not a neighbouring line's edge.
     detection = DetectionSettings.from_dict(manifest.get("detection"))
-    pts.extend(inner_cut_points(manifest, clips, pts, detection.candidate_gap_s))
+    pts.extend(inner_cut_points(manifest, clips, pts, detection))
     pts.sort(key=lambda p: (p["cut_after_sec"], p["resume_sec"]))
     return pts
 

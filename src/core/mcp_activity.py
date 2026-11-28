@@ -83,8 +83,6 @@ def summarize(action: str, params: Dict[str, Any], ok: bool, result: Any = None,
             if int(r.get("problem_count") or 0):
                 bits.append(_plural(int(r["problem_count"]), "problem"))
             return " · ".join(bits)
-        if action == "get_vo_words":
-            return _plural(int(r.get("word_count") or 0), "word") + f" · line {r.get('segment_id', '?')}"
         if action == "get_vo_segments":
             return " · ".join([
                 _plural(int(r.get("returned_segments") or len(r.get("segments") or [])), "VO line"),

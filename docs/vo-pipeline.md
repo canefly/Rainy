@@ -134,13 +134,16 @@ Code: [`src/core/vo_review.py`](../src/core/vo_review.py) (rules, `compute_kept_
 7. **Older transcripts** (version 1, no islands) still export the old continuous narration packs.
 
 **Cuts inside a line (built).** Whisper sometimes glues two sentences into one line, and then "after the line" is too coarse: the only cut points near it belong to the neighbouring lines, so a lock "in the middle" snapped to another clip. Now:
-   - Every pause between two words of a line that is at least `candidate_gap_s` (**0.15 s**, stored with the transcript's detection settings) becomes a named candidate, e.g. `c12-7` (line 12, after its 7th word). The cut sits on the quietest moment of the pause (from the cached loudness envelope; the middle of the pause if there is none). Pauses already inside deleted silence are the existing `gap` points and are not repeated.
-   - The waveform decides where a cut can go, Whisper only labels the words around it, the AI only picks. Candidates come from the word times already in the transcript JSON: no second transcription engine.
-   - **What the AI sees:** `get_vo_segments` puts `internal_cuts` on each line that has pauses inside it: `{id, text_before, text_after, silence_sec, boundary (sentence / clause / pause), global_time}`. The new `get_vo_words(segment_id)` tool lists every word of one line with its time and the silence after it, for the rare line that needs it.
+   - **The audio engine finds the pauses.** The same loudness engine that builds the speech islands is run again with a finer setting: a quiet dip of at least `candidate_gap_s` (**0.15 s**, stored with the transcript's detection settings) inside one line becomes a named candidate, e.g. `c12-1` (line 12, its second dip). The cut sits on the quietest moment of the dip. Dips already inside deleted silence are the existing `gap` points and are not repeated.
+   - **Whisper is the second option.** Its word times are not trusted for cutting. They only (a) label each dip with the few words nearby, and (b) act as a **fallback** when the audio cannot be measured (file missing or unreadable): then pauses come from the gaps between Whisper's words, and each candidate says `source: "whisper"` instead of `"audio"` so the AI trusts it less.
+   - No per-word timestamps go to the AI (that would be noise): only a few labelled dips per line.
+   - **What the AI sees:** `get_vo_segments` puts `internal_cuts` on each line that has pauses inside it: `{id, text_before, text_after, silence_sec, source, boundary (sentence / clause / pause), global_time}`.
    - **Locking:** `simulate_aroll_lock` takes `after_cut_id` instead of `after_segment_id`. An unknown id is rejected (`rejected_locks`) and the card is left alone. A raw time inside a merged line now snaps to the nearest candidate instead of a neighbour's edge.
    - The VO clip is split at the candidate (the same mechanism as a `breath` point), so the narration continues from exactly where it stopped.
 
 **What the export tells the AI:** `vo_mode`, `vo_clip_count`, `silence_deleted_sec`, `dropped_by_review_sec`, `snapped_cuts`, `open_review_flags`, `review_note`, and **`placements`**: for every A-roll, the words heard right before and right after its cut (`heard_before` / `heard_after`), so a wrong placement is readable ("...the bubble." | "We then...") and not just a number. `check_note` appears when a lock had to move more than 1 s to reach a real spot.
+
+**The rule the AI works by: meaning, not words.** The AI compares the raw script with what the narrator actually said. The narrator rewords, freestyles and ad-libs, and the A-roll still goes where the script's *point* ends, however it was said. The AI is told this in the welcome's non-negotiables and in the `assembly` guide ("The rule behind every placement"): match by meaning, never require identical words, never leave an A-roll unplaced because its exact sentence is missing, and tell the editor when the narrator skipped a point entirely.
 
 **Not built (on purpose):** loosening the automatic line split (a second pass that splits without punctuation) and showing the thresholds in the Review tab. Candidates already let the AI cut where the script cuts without changing the lines, so line ids, review flags and the Review tab stay as they are. If real VO files show lines that are still too coarse, `candidate_gap_s` is the knob (it is stored in the transcript JSON `detection` block; no UI yet).
 
@@ -161,7 +164,7 @@ Code: [`src/core/vo_assembly.py`](../src/core/vo_assembly.py) (cut model, cut po
 | File | Covers |
 |---|---|
 | `tests/test_vo_islands.py` | Island detection and snapping, on generated audio with known gaps |
-| `tests/test_vo_inner_cuts.py` | Cut candidates inside a line, the threshold, envelope placement, `internal_cuts` / `get_vo_words`, `after_cut_id`, the placements report, and the whole thing over the real MCP bridge |
+| `tests/test_vo_inner_cuts.py` | Cut candidates found from the waveform, the Whisper fallback, the threshold, `internal_cuts`, `after_cut_id`, the placements report, and the whole thing over the real MCP bridge |
 | `tests/test_vo_review.py` | Flag rules, VO clips (kept ranges), drops, cut summary, timing rebuild |
 | `tests/test_vo_review_stage.py` | Review tab: load, decide, noise slider, greyed silence, keyboard, dialog badge, zoom, scrub, clip edges, cut preview playback |
 | `tests/test_vo_cut_preview.py` | Source ↔ cut time mapping, and that the FFmpeg render is sample-accurate |

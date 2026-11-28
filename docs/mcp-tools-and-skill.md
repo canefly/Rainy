@@ -60,4 +60,4 @@ Releasing: users only get new tools and instructions in a new build (`instructio
 
 ## Current tools
 
-`get_guide`, `get_workspace_status`, `get_masked_script_and_aroll`, `get_footage_details`, `get_vo_segments`, `get_vo_words`, `apply_script_vo_highlight`, `simulate_aroll_lock`, `trigger_xml_export`. `get_footage_details` makes the AI read the footage (real length, frame rate, size, where each cut lands) before it chooses a path or a cut; see the `footage` guide.
+`get_guide`, `get_workspace_status`, `get_masked_script_and_aroll`, `get_footage_details`, `get_vo_segments`, `apply_script_vo_highlight`, `simulate_aroll_lock`, `trigger_xml_export`. `get_footage_details` makes the AI read the footage (real length, frame rate, size, where each cut lands) before it chooses a path or a cut; see the `footage` guide.
