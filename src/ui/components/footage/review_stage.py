@@ -121,6 +121,12 @@ class _AudioPreview(QObject):
             self._player.setAudioOutput(self._out)
             self._player.mediaStatusChanged.connect(self._on_status)
             self._player.playbackStateChanged.connect(self._on_state)
+            self._player.errorOccurred.connect(self._on_error)
+
+    def _on_error(self, error, message=""):
+        # Without this a missing/broken multimedia backend fails silently: the preview renders but never plays.
+        logger.error("Audio preview player error: %s (%s) source=%s", error, message, self._source)
+        self._pending_ms = None
 
     def play(self, path: str, start: float, end: Optional[float] = None, tmap: Optional[TimeMap] = None):
         """Plays `path` from `start` (media seconds) to `end` (or the end of the file).

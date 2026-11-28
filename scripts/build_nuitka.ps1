@@ -65,6 +65,7 @@ Write-Host ">>> Invoking Nuitka compiler..." -ForegroundColor Green
     --assume-yes-for-downloads `
     --windows-console-mode=disable `
     --enable-plugin=pyside6 `
+    --include-qt-plugins=multimedia `
     --include-package=qfluentwidgets `
     --include-package-data=qfluentwidgets `
     --include-package=docx `
@@ -137,6 +138,14 @@ if (-not (Test-Path $Vad) -or (Get-Item $Vad).Length -lt 100KB) {
     Write-Error "faster_whisper\assets\silero_vad_v6.onnx is missing from the build. Transcription would fail for every user."
 }
 Write-Host ">>> Speech VAD model is bundled." -ForegroundColor Green
+
+# Qt Multimedia needs its backend plugin or QMediaPlayer plays nothing (the Review tab's audio preview
+# rendered fine and then stayed silent in installed builds), so fail the build instead.
+$Mm = Join-Path $ProjectRoot "dist_nuitka\main.dist\PySide6\qt-plugins\multimedia\ffmpegmediaplugin.dll"
+if (-not (Test-Path $Mm)) {
+    Write-Error "PySide6\qt-plugins\multimedia\ffmpegmediaplugin.dll is missing from the build. Audio preview would not play for any user."
+}
+Write-Host ">>> Qt multimedia backend is bundled." -ForegroundColor Green
 
 # 6. Engines (libmpv, FFmpeg, FFprobe) are NOT bundled any more. After the license check passes the app
 #    downloads them once into %LOCALAPPDATA%\com.canefly.knot\bin from the files the server has pinned
