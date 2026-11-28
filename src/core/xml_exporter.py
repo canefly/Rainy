@@ -983,7 +983,22 @@ def _assembly_report(segments: List[Dict[str, Any]], cut_model: Any, fps: float,
             moved.append({"row_index": a.get("row_index"), "requested_sec": req, "snapped_to_sec": got,
                           "moved_sec": a.get("vo_cut_shift_sec"), "kind": a.get("vo_cut_kind", ""),
                           "resume_sec": a.get("vo_resume_sec")})
+    placements = []
+    if cut_model is not None:
+        from .vo_inner_cuts import words_around
+        for a in arolls:
+            cut = a.get("vo_cut_sec")
+            if cut is None:
+                continue
+            resume = a.get("vo_resume_sec")
+            placements.append({
+                "row_index": a.get("row_index"),
+                "cut_kind": a.get("vo_cut_kind", ""),
+                **words_around(cut_model.manifest, float(cut), float(resume if resume is not None else cut)),
+            })
+    far = [m["row_index"] for m in moved if float(m.get("moved_sec") or 0.0) > 1.0]
     out: Dict[str, Any] = {
+        "placements": placements,
         "vo_mode": "vo_clips" if cut_model is not None else "continuous",
         "vo_clip_count": len(vo),
         "aroll_clip_count": len(arolls),
@@ -994,6 +1009,12 @@ def _assembly_report(segments: List[Dict[str, Any]], cut_model: Any, fps: float,
         out["silence_deleted_sec"] = cut_model.summary.get("silence_deleted_sec", 0.0)
         out["dropped_by_review_sec"] = cut_model.summary.get("dropped_sec", 0.0)
         out["open_review_flags"] = cut_model.open_flags
+    if far:
+        out["check_note"] = (
+            f"Row(s) {', '.join(str(r) for r in far)} moved more than 1 s to reach a real cut spot, so the A-roll probably "
+            "sits on the wrong line. Read `placements` (heard_before / heard_after) and re-lock with after_segment_id "
+            "or after_cut_id."
+        )
     return out
 
 

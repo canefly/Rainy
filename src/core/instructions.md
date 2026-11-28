@@ -39,7 +39,8 @@ This page is only the overview. The rules live in the guides: call `get_guide` w
 | `get_workspace_status` | Project snapshot: document, footage links, VO, lock status, sequence settings, Auto-Conform on/off. |
 | `get_footage_details` | Reads every linked footage file itself: real length, fps, size, audio, where each cut lands, every problem. Call before locking or exporting. |
 | `get_masked_script_and_aroll` | Numbered script paragraphs `[P0..Pn]` with A-Roll tokens, plus the A-Roll manifest (timecodes, bound file, footage facts). |
-| `get_vo_segments` | Whisper VO lines (waveform-snapped), `cut_points` (the valid A-Roll spots), and the two clocks. |
+| `get_vo_segments` | Whisper VO lines (waveform-snapped), `cut_points` (valid A-Roll spots between lines), `internal_cuts` (valid spots inside a line), and the two clocks. |
+| `get_vo_words` | All words of ONE VO line with times, the silence after each, and its cut candidates. Rare: only when `internal_cuts` is not enough. |
 | `apply_script_vo_highlight` | Shows what the narrator actually said as colored overlays in the script viewer. |
 | `simulate_aroll_lock` | Locks and checks off A-Roll cards, saving where each plays in the VO. |
 | `trigger_xml_export` | Exports the 3-track Premiere XML and reports what it did. |
@@ -74,9 +75,11 @@ This page is only the overview. The rules live in the guides: call `get_guide` w
      $$\text{[Narration A]} \longrightarrow \mathbf{\text{[A-Roll Plays]}} \longrightarrow \text{[Narration B]}$$
    - Any A-Roll card(s) between Narration A and Narration B are locked by calling `simulate_aroll_lock` (one entry per card; this is also what checks the card off in the editor's checklist) with:
      - `after_segment_id` = id of the **last VO line of Narration A** (from `get_vo_segments`). Rainy converts it to the exact cut and resume seconds from the waveform. **Prefer this over seconds.**
+     - `after_cut_id` = use INSTEAD of `after_segment_id` when the script cuts **inside** a line (an id from that line's `internal_cuts`, see guide `vo-clips`).
      - `resume_segment_id` = only when Narration B does not start with the very next line (you are skipping a retake or stumble). Otherwise omit it.
      - `vo_lead_in_text` = last spoken words of Narration A
    - Several A-Roll cards in a row after the same line all get the same `after_segment_id`; they play back to back.
+   - If the reply has `rejected_locks`, those cards were NOT locked (unknown `after_cut_id`): fix the ids and lock them again.
 
 ## C. The 3 paragraph layers (`get_masked_script_and_aroll`)
 1. **Layer 1: spoken narration (`type: "TEXT"`):** the actual voiceover script. Matches Whisper VO segments.
@@ -108,7 +111,13 @@ The VO audio is already cut mechanically, before you do anything:
   - `start` / `end`: before the first or after the last VO clip.
   Each has `after_segment_id` (the line spoken just before it) and `gap_sec`. A line's `gap_after_sec` tells you how much silence follows it.
   A gap with `mid_line: true` is a pause **inside** one line (the line carries on after it). Only use it when the script really cuts mid-sentence; `after_segment_id` on a lock always means after the **whole** line.
-- **Snapping:** on export every lock time is snapped to the nearest cut point, so A-Roll can never split a word. Moved locks are listed in `snapped_cuts`; if one moved more than ~1 s, you probably picked the wrong line: re-check it against the script.
+- **Cuts inside a line (`internal_cuts`).** Whisper sometimes merges two sentences into one line, and then "after the line" is too coarse. A line that has pauses inside it carries `internal_cuts`: each is `{id, text_before, text_after, silence_sec, boundary, global_time}`.
+  - `text_before` / `text_after` are the few words either side of the pause. `boundary` says what the word before it is: `sentence` (ends a sentence), `clause` (comma, colon), or `pause` (just a pause, mid-phrase).
+  - When the script puts A-Roll in the middle of a line, lock with `after_cut_id` (the id) instead of `after_segment_id`. Choose by the WORDS: the narration the A-Roll follows ends at `text_before`, the next begins at `text_after`. Never guess a time inside a line.
+  - A line with no `internal_cuts` has no safe spot inside it. Lock after the whole line (`after_segment_id`) or before the next one.
+  - `after_segment_id` always means after the **whole** line, even when the line has internal cuts.
+  - `get_vo_words(segment_id)` lists every word of one line with its time and the silence after it, for the rare line where the few words of context are not enough.
+- **Snapping:** on export every lock time is snapped to the nearest cut point (a time inside a line snaps to the nearest internal cut, not to a neighbouring line's edge), so A-Roll can never split a word. Moved locks are listed in `snapped_cuts`; if one moved more than ~1 s, you probably picked the wrong line: re-check it against the script.
 - **Review decisions** (duplicate takes, false starts, wordless sounds) are the editor's, made in the Review tab. Dropped audio is already gone from the VO clips. Do not try to re-decide them.
 
 <!-- guide:footage | before locking or exporting: reading the real files (lengths, formats, cuts that do not fit) -->
@@ -144,6 +153,7 @@ Before exporting: footage read (guide `footage`), cards locked (guide `assembly`
 - **Bi-directional video ↔ audio `<link>` elements:** every camera clip with video on `V1` and audio on `A2` carries matching `<sourcetrack>` and `<link>` elements. Rainy writes them; without them Premiere treats the clips as detached.
 - **Markers:** off by default (`include_clip_markers=false`) for a clean timeline.
 - **Real file lengths:** every file entry carries the file's real length; a cut that ran past the end of its footage was trimmed and listed in `footage_warnings` (`footage_note` says so). Tell the editor which rows.
+- **Check where each A-Roll landed:** `placements` lists, per A-Roll row, `heard_before` and `heard_after` (the words either side of the cut) and `cut_kind`. Compare each with the script: the A-Roll must sit between the narration the script puts before it and after it. A wrong one is readable here ("...the bubble." | "We then...") instead of being a number. `check_note` appears when a lock had to move more than 1 s to reach a real cut spot: re-lock those rows with `after_segment_id` or `after_cut_id`.
 - **What the reply tells you:** `vo_clip_count`, `silence_deleted_sec`, `snapped_cuts` (locks moved onto real gaps), `footage_warnings`, `open_review_flags`, `review_note`. Mention `review_note` in one line; do not ask about open review flags.
 
 <!-- guide:vo-audit | comparing what was spoken to the script -->

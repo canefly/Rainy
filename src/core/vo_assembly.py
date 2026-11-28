@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional
 
 from . import vo_review as R
 from .vo_engine import load_vo_transcript_json
+from .vo_inner_cuts import find_inner, inner_cut_points, internal_cuts_by_segment
 from .vo_islands import DetectionSettings
 
 EPS = 1e-6
@@ -147,8 +148,15 @@ def cut_points(manifest: Dict[str, Any], clips: List[Dict[str, Any]]) -> List[Di
     end = clips[-1]["global_out"]
     pts.append({"kind": "end", "cut_after_sec": round(end, 3), "resume_sec": round(end, 3),
                 "after_segment_id": last_seg_before(end), "gap_sec": 0.0})
+    # Pauses INSIDE a line (a merged line has no gap or breath between lines to cut at): named candidates, so a lock
+    # time that falls inside such a line snaps to one of them instead of a neighbouring line's edge.
+    detection = DetectionSettings.from_dict(manifest.get("detection"))
+    pts.extend(inner_cut_points(manifest, clips, pts, detection.candidate_gap_s))
     pts.sort(key=lambda p: (p["cut_after_sec"], p["resume_sec"]))
     return pts
+
+
+_KIND_RANK = {"breath": 1, "inner": 2}      # on a tie prefer a real gap, then a breath, then a pause inside a line
 
 
 def _distance(t: float, lo: float, hi: float) -> float:
@@ -164,8 +172,7 @@ def snap_cut(t: float, points: List[Dict[str, Any]], not_before: float = 0.0) ->
     """Nearest cut spot to a requested cut time. A time anywhere inside a gap counts as
     that gap. Spots before `not_before` (the narration already used) are skipped."""
     usable = [p for p in points if p["cut_after_sec"] >= not_before - EPS] or points[-1:]
-    return min(usable, key=lambda p: (_distance(t, p["cut_after_sec"], p["resume_sec"]),
-                                      0 if p["kind"] != "breath" else 1))
+    return min(usable, key=lambda p: (_distance(t, p["cut_after_sec"], p["resume_sec"]), _KIND_RANK.get(p["kind"], 0)))
 
 
 def snap_resume(t: float, points: List[Dict[str, Any]], not_before: float) -> float:
@@ -280,7 +287,10 @@ TIME_CLOCKS_NOTE = {
     "source_in / source_out": "seconds inside that part's audio file (source_file). Use only to describe a line.",
     "global_in / global_out": "seconds on the joined VO timeline (Part 1, then Part 2... with the part offset added). "
                               "Every lock time (vo_cut_after_sec, vo_resume_sec) is GLOBAL time.",
-    "cut_points": "the only places A-roll can go, in global time. Pick one by after_segment_id. "
+    "internal_cuts": "on a line: pauses INSIDE that line (id, the words before and after, silence_sec, boundary = "
+                     "sentence/clause/pause). The only valid spots when the script cuts inside a line: lock with "
+                     "after_cut_id. If a line has no internal_cuts there is no safe spot inside it.",
+    "cut_points": "the only places A-roll can go BETWEEN lines, in global time. Pick one by after_segment_id. "
                   "'gap' = deleted silence between VO clips; 'breath' = two lines inside one VO clip. "
                   "All silence is deleted anyway, so a gap that gets no A-roll simply closes up. "
                   "mid_line: true marks a pause inside one line (the line continues after it); "
@@ -293,8 +303,20 @@ def cut_points_for_segments(model: Optional[CutModel], segments: List[Dict[str, 
     if model is None:
         return []
     ids = {int(s.get("id", -1)) for s in segments}
-    return [p for p in model.points if not ids or p["after_segment_id"] in ids
-            or (p["kind"] == "start" and 0 in ids)]
+    return [p for p in model.points if p["kind"] != "inner" and (not ids or p["after_segment_id"] in ids
+            or (p["kind"] == "start" and 0 in ids))]
+
+
+def internal_cuts_for_lines(model: Optional[CutModel], segments: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The given lines with `internal_cuts` added where a line has pauses inside it (absent = no candidate)."""
+    if model is None:
+        return segments
+    by_seg = internal_cuts_by_segment(model.points)
+    out = []
+    for s in segments:
+        cuts = by_seg.get(int(s.get("id", -1)))
+        out.append({**s, "internal_cuts": cuts} if cuts else s)
+    return out
 
 
 def resolve_lock_times(lock: Dict[str, Any], model: Optional[CutModel]) -> tuple:
@@ -305,7 +327,11 @@ def resolve_lock_times(lock: Dict[str, Any], model: Optional[CutModel]) -> tuple
     cut = float(cut) if cut is not None else None
     res = float(res) if res is not None else None
     if model is not None:
-        if lock.get("after_segment_id") is not None:
+        if lock.get("after_cut_id"):
+            spot = find_inner(model.points, lock["after_cut_id"])
+            if spot is not None:               # a pause inside a line: cut and resume are the same moment
+                cut, res = spot["cut_after_sec"], spot["resume_sec"]
+        elif lock.get("after_segment_id") is not None:
             spot = point_after_segment(int(lock["after_segment_id"]), model)
             if spot is not None:
                 cut = spot["cut_after_sec"]
@@ -334,7 +360,8 @@ def review_status_payload(model: Optional[CutModel]) -> Dict[str, Any]:
     return {
         "vo_mode": "vo_clips",
         "vo_clip_count": len(model.clips),
-        "vo_cut_point_count": len(model.points),
+        "vo_cut_point_count": sum(1 for p in model.points if p["kind"] != "inner"),
+        "vo_inner_cut_count": sum(1 for p in model.points if p["kind"] == "inner"),
         "silence_deleted_sec": model.summary.get("silence_deleted_sec", 0.0),
         "dropped_by_review_sec": model.summary.get("dropped_sec", 0.0),
         "open_review_flags": model.open_flags,

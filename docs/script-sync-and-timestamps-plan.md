@@ -50,6 +50,18 @@ Asked for between Phase 3 and 4: Premiere often imported the XML with odd sequen
 - **To verify in Premiere:** (1) import an XML: Sequence Settings should read Timebase 30, 1920x1080, Square Pixels, No Fields, 30 fps timecode, 48000 Hz. (2) Double-click a clip, open it in the Source monitor: its length should equal the real file. (3) A clip cut near the end of its file: no offline/short media.
 - Not done: the Preview File Format / Codec (QuickTime ProRes in the dialog) is not part of the XML format, so Premiere's own default applies. Files still declare the sequence's frame rate rather than their own (kept so cut frames stay consistent); if Premiere shows a rate mismatch on clips, the file `<rate>` is the thing to change.
 
+## Phase 4 status: built (candidates, `get_vo_words`, `after_cut_id`, placements report); not built: loosened split, Review-tab settings
+
+Plain version: the AI could only put A-roll *between* VO lines. When Whisper glued two sentences into one line there was no valid spot inside it, so a cut meant for the middle snapped to a neighbouring line's edge and the A-roll landed on the wrong clip. Now every pause inside a line is a named cut candidate the AI can pick.
+
+- **Engine** (`src/core/vo_inner_cuts.py`, joined into `vo_assembly.cut_points`): a pause of at least `candidate_gap_s` (new `DetectionSettings` field, default 0.15 s, stored in the transcript's `detection` block) between two words of one line becomes an `inner` cut point `c<line>-<word>`. Placed on the quietest moment of the pause (cached envelope, else the middle). Pauses in deleted silence are existing `gap` points. Transcripts without word data (older ones) get none, so nothing changes for them.
+- **Snapping fixed:** `snap_cut` now sees these points, so a lock time inside a merged line lands on the nearest pause, not another line's edge. Ties prefer a real gap, then a breath, then an inner pause.
+- **MCP:** `get_vo_segments` adds `internal_cuts` to lines that have pauses inside them (small: id, a few words each side, silence, boundary). New tool `get_vo_words(segment_id)`. `simulate_aroll_lock` accepts `after_cut_id`; an unknown id is rejected (`rejected_locks`), the card is not locked. The `vo-clips`, `assembly` and `xml-export` guides and the tools table explain all of it.
+- **Script-guided check:** the export reply has `placements` (words heard before/after each A-roll's cut) and `check_note` when a lock moved more than 1 s.
+- **Not built, on purpose:** step 2 (a second, punctuation-free split pass and Review-tab settings). Candidates let the AI cut where the script cuts without changing line ids, review flags or the Review tab. Revisit if real VO files still show lines too coarse; `candidate_gap_s` is the knob.
+- **Needs your real VO to tune:** 0.15 s is a starting value from the plan's 0.12-0.15 s range. Too low = many weak candidates in `internal_cuts` (payload grows); too high = misses short breaths. Try it on a real VO and check how many `internal_cuts` a typical line gets.
+- Tests: `tests/test_vo_inner_cuts.py` (12), including a full round trip over the real MCP bridge.
+
 ## Phase 3 status: built (decisions: newer edit wins; ask only before removing cards; card edits always rewrite the script)
 
 One rule: **whichever side you changed last wins, and the other follows.** Code: `src/core/script_sync.py`.
@@ -170,7 +182,7 @@ Phases are ordered so each ships alone and nothing is rebuilt on a guess. Every 
 5. ~~Save button~~ done in Phase 1 (labels renamed, project-only, no .docx export).
 6. Tests: script edit -> card updates; card edit -> survives conform toggle and re-import; label and tooltip tests.
 
-### Phase 4: AI sees every possible cut inside a line (cause D)
+### Phase 4: AI sees every possible cut inside a line (cause D) — BUILT (steps 1, 3, 4, 5, 6, 7), see "Phase 4 status" below. Step 2 (loosen the automatic split) deliberately NOT built.
 Principle kept: **the silence detector produces the candidates, Whisper only labels them, the AI only picks.**
 1. **Sub-line cut candidates in the engine.** For every Whisper line, find every silence (speech island boundary, or a quiet dip >= `candidate_gap_s`, around 0.12-0.15 s) that falls between two words, using the word times already in the transcript JSON. Output as `internal_cuts` on the line: `{id, after_word_index, text_before_tail, text_after_head, silence_sec, global_time, kind: gap|breath, strength}`.
 2. **Loosen the automatic split, but safely.** Keep the current rule (punctuation + 0.70 s) as the default. Add a second pass that can split without punctuation when the silence is clearly a sentence boundary (long relative to that speaker's in-sentence gaps). Both settings surface in Review so you can tune them.

@@ -1070,10 +1070,13 @@ class WorkspaceView(QWidget):
             s_id = int(params.get("start_id", 0))
             e_id = int(params.get("end_id", 999999))
             segs = getattr(self.current_doc, "vo_segments", []) or []
-            from ...core.vo_assembly import TIME_CLOCKS_NOTE, cut_points_for_segments, load_cut_model
+            from ...core.vo_assembly import (
+                TIME_CLOCKS_NOTE, cut_points_for_segments, internal_cuts_for_lines, load_cut_model,
+            )
             from ...core.vo_islands import slim_segments
             filtered = slim_segments([s for s in segs if s_id <= int(s.get("id", 0)) <= e_id])
             cut_model = load_cut_model(self.current_doc)
+            filtered = internal_cuts_for_lines(cut_model, filtered)       # pauses inside lines, as named candidates
             return {
                 "time_clocks": TIME_CLOCKS_NOTE,
                 "cut_points": cut_points_for_segments(cut_model, filtered),
@@ -1086,6 +1089,23 @@ class WorkspaceView(QWidget):
                 "returned_segments": len(filtered),
                 "segments": filtered,
             }
+
+        elif action == "get_vo_words":
+            from ...core.vo_assembly import load_cut_model
+            from ...core.vo_engine import load_vo_transcript_json
+            from ...core.vo_inner_cuts import line_words
+            from ...core.vo_islands import DetectionSettings
+            path = getattr(self.current_doc, "vo_transcript_path", "") or ""
+            manifest = load_vo_transcript_json(path) if path else None
+            if not manifest:
+                return {"error": "No VO transcript is loaded, so there are no words to show."}
+            model = load_cut_model(self.current_doc)
+            gap = DetectionSettings.from_dict(manifest.get("detection")).candidate_gap_s
+            seg_id = params.get("segment_id")
+            if seg_id is None:
+                return {"error": "segment_id is required (a line id from get_vo_segments)."}
+            reply = line_words(manifest, int(seg_id), model.points if model else [], gap)
+            return reply or {"error": f"No VO line with id {seg_id}."}
 
         elif action == "apply_script_vo_highlight":
             diffs_list = params.get("diffs") or []
@@ -1119,14 +1139,24 @@ class WorkspaceView(QWidget):
             updated_rows = []
             resolved = []
             cut_model = None
-            if any(lk.get("after_segment_id") is not None or lk.get("resume_segment_id") is not None for lk in locks_list):
+            if any(lk.get("after_segment_id") is not None or lk.get("resume_segment_id") is not None
+                   or lk.get("after_cut_id") for lk in locks_list):
                 cut_model = load_cut_model(self.current_doc)
+            rejected = []
             for lk in locks_list:
                 r_idx = lk.get("row_index")
                 it_id = lk.get("item_id")
+                if lk.get("after_cut_id"):
+                    from ...core.vo_inner_cuts import find_inner
+                    if cut_model is None or find_inner(cut_model.points, lk["after_cut_id"]) is None:
+                        # never lock on a made-up id: leave the card alone and tell the AI
+                        rejected.append({"row_index": r_idx, "after_cut_id": lk["after_cut_id"],
+                                         "error": "unknown after_cut_id: use an id from internal_cuts in get_vo_segments"})
+                        continue
                 cut_sec, res_sec = resolve_lock_times(lk, cut_model)
-                if lk.get("after_segment_id") is not None or lk.get("resume_segment_id") is not None:
-                    resolved.append({"row_index": r_idx, "vo_cut_after_sec": cut_sec, "vo_resume_sec": res_sec})
+                if lk.get("after_segment_id") is not None or lk.get("resume_segment_id") is not None or lk.get("after_cut_id"):
+                    resolved.append({"row_index": r_idx, "vo_cut_after_sec": cut_sec, "vo_resume_sec": res_sec,
+                                     **({"after_cut_id": lk["after_cut_id"]} if lk.get("after_cut_id") else {})})
                 lead_txt = lk.get("vo_lead_in_text", "")
                 has_adlib = bool(lk.get("vo_has_adlib", False))
                 adlib_note = lk.get("vo_adlib_note", "")
@@ -1151,6 +1181,7 @@ class WorkspaceView(QWidget):
             return {
                 "locked_rows": updated_rows,
                 "resolved_from_segments": resolved,
+                **({"rejected_locks": rejected} if rejected else {}),
                 "total_locked": sum(1 for it in self.current_doc.items if getattr(it, "vo_status", "PENDING") == "LOCKED"),
                 "total_items": len(self.current_doc.items),
             }
