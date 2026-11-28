@@ -71,6 +71,8 @@ Write-Host ">>> Invoking Nuitka compiler..." -ForegroundColor Green
     --include-package-data=docx `
     --include-package=certifi `
     --include-package-data=certifi `
+    --include-package=faster_whisper `
+    --include-package-data=faster_whisper `
     --include-data-dir=assets=assets `
     --windows-icon-from-ico=assets/logo.ico `
     --output-dir=dist_nuitka `
@@ -127,6 +129,14 @@ if ($Reply -notmatch '"knot-native-mcp"') {
     Write-Error "knot-mcp.exe did not answer initialize correctly. Reply was: $Reply"
 }
 Write-Host ">>> knot-mcp.exe answers initialize correctly." -ForegroundColor Green
+
+# 5b. Data files that Nuitka does not copy on its own. Missing silero_vad_v6.onnx made every transcription fail
+#     ("Load model ... silero_vad_v6.onnx failed. File doesn't exist") in an installed build, so fail the build instead.
+$Vad = Join-Path $ProjectRoot "dist_nuitka\main.distaster_whisperssets\silero_vad_v6.onnx"
+if (-not (Test-Path $Vad) -or (Get-Item $Vad).Length -lt 100KB) {
+    Write-Error "faster_whisperssets\silero_vad_v6.onnx is missing from the build. Transcription would fail for every user."
+}
+Write-Host ">>> Speech VAD model is bundled." -ForegroundColor Green
 
 # 6. Engines (libmpv, FFmpeg, FFprobe) are NOT bundled any more. After the license check passes the app
 #    downloads them once into %LOCALAPPDATA%\com.canefly.knot\bin from the files the server has pinned
