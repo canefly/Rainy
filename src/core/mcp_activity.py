@@ -78,6 +78,11 @@ def summarize(action: str, params: Dict[str, Any], ok: bool, result: Any = None,
                 _plural(len(r.get("masked_paragraphs") or []), "paragraph"),
                 _plural(int(r.get("total_aroll_clips") or len(r.get("aroll_manifest") or [])), "A-roll cue"),
             ])
+        if action == "get_footage_details":
+            bits = [_plural(int(r.get("clip_count") or 0), "clip")]
+            if int(r.get("problem_count") or 0):
+                bits.append(_plural(int(r["problem_count"]), "problem"))
+            return " · ".join(bits)
         if action == "get_vo_segments":
             return " · ".join([
                 _plural(int(r.get("returned_segments") or len(r.get("segments") or [])), "VO line"),

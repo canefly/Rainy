@@ -364,6 +364,11 @@ class Database:
         if hasattr(self, "_in_memory_overrides") and doc_signature:
             self._in_memory_overrides.pop(doc_signature, None)
 
+    def delete_override(self, doc_signature: str, item_id: str):
+        """Forgets one card's time override (its card was removed, or the script's own time replaced it)."""
+        if hasattr(self, "_in_memory_overrides") and doc_signature:
+            self._in_memory_overrides.get(doc_signature, {}).pop(item_id, None)
+
     def get_overrides(self, doc_signature: str) -> Dict[str, Dict[str, Any]]:
         if not hasattr(self, "_in_memory_overrides"):
             self._in_memory_overrides = {}

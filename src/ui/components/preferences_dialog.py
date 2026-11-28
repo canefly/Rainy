@@ -966,16 +966,16 @@ class PreferencesWindow(FramelessWindow):
             "24.0 fps (Cinema)",
             "25.0 fps (PAL)",
             "29.97 fps (NTSC)",
-            "30.0 fps (Web)",
+            "30.0 fps (Default)",
             "59.94 fps (High NTSC)",
             "60.0 fps (High Speed)"
         ])
-        current_fps = db.get_setting("timeline_framerate", "23.976")
+        current_fps = db.get_setting("timeline_framerate", "30")
         fps_map = {
             "23.976": 0, "24": 1, "24.0": 1, "25": 2, "25.0": 2,
             "29.97": 3, "30": 4, "30.0": 4, "59.94": 5, "60": 6, "60.0": 6
         }
-        self.fps_combo.setCurrentIndex(fps_map.get(str(current_fps), 0))
+        self.fps_combo.setCurrentIndex(fps_map.get(str(current_fps), 4))
         self.fps_combo.currentTextChanged.connect(self._on_fallback_fps_changed)
         self.fps_combo.setFixedWidth(180)
         self.fps_combo.setFixedHeight(32)

@@ -1014,7 +1014,7 @@ def mask_urls_in_text(text: str) -> str:
 def build_masked_script_payload(
     doc_state: DocumentState,
     linked_footage: Optional[Dict[str, str]] = None,
-    fps: float = 23.976,
+    fps: float = 30.0,
     start_block: int = 0,
     end_block: int = 999999,
 ) -> Dict[str, Any]:
@@ -1031,13 +1031,14 @@ def build_masked_script_payload(
     linked_map = linked_footage or {}
     exact_fps, nominal_base, _, _ = analyze_framerate(fps)
     conform_on = item_times.conform_is_on()
+    footage_cache: Dict[str, Dict[str, Any]] = {}
 
     # Group A-Roll ScriptItems by their paragraph sync_id
     items_by_sync: Dict[int, List[Dict[str, Any]]] = {}
     aroll_manifest: List[Dict[str, Any]] = []
 
     for item in doc_state.items:
-        from .xml_exporter import item_source_frames
+        from .xml_exporter import cue_footage_summary, item_source_frames
         in_frame, out_frame = item_source_frames(item, linked_map, exact_fps, nominal_base, conform_on)
         dur_frames = max(nominal_base, out_frame - in_frame)
         dur_sec = round(dur_frames / exact_fps, 3)
@@ -1070,6 +1071,9 @@ def build_masked_script_payload(
             "duration_seconds": dur_sec,
             "bound_file_path": matched_file,
             "bound_file_name": os.path.basename(matched_file) if matched_file else "UNLINKED",
+            # the footage itself, read from the file: real length, format, and whether this cut fits inside it
+            "footage": (cue_footage_summary(item, linked_map, exact_fps, nominal_base, in_frame, out_frame, footage_cache)
+                        if (not item.is_single and item.end_timecode) else None),
             "is_checked": item.is_checked,
             "vo_locked": getattr(item, "vo_locked", False),
             "vo_cut_after_sec": getattr(item, "vo_cut_after_sec", None),

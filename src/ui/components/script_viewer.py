@@ -991,6 +991,9 @@ class ScriptViewer(QFrame):
         self.paper_theme = "dark"       # "dark" | "light"
         self.is_edit_mode = False
         self.is_dirty = False
+        # Set by the workspace: callable(edited_blocks) -> bool. Returning False keeps the editor open (the editor
+        # declined, e.g. saving would remove A-roll cards), so nothing the user typed is lost.
+        self.pre_save_check = None
         self._updating_programmatically = False
         self._anchor_block_num_cache: Dict[str, int] = {}
         self._sync_link_map: Dict[int, str] = {}
@@ -1692,6 +1695,8 @@ class ScriptViewer(QFrame):
 
     def save_edits(self):
         edited_blocks = self.extract_edited_blocks()
+        if self.pre_save_check is not None and self.pre_save_check(edited_blocks) is False:
+            return
         self.is_dirty = False
         self.set_edit_mode(False)
         self.save_requested.emit(edited_blocks)

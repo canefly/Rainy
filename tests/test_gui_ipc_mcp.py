@@ -250,3 +250,81 @@ def test_bundled_sop_fallback_matches_instructions_md():
     md_path = os.path.join(os.path.dirname(mcp_server.__file__), "instructions.md")
     with open(md_path, encoding="utf-8") as f:
         assert mcp_server._FALLBACK_INSTRUCTIONS == f.read()
+
+
+def test_footage_details_over_the_real_bridge(qapp, tmp_path, monkeypatch):
+    """The AI reads the footage from the files before it cuts: tool is listed, answers over the pipe, flags a cut that
+    runs past the end of its file, and the export trims it, reports it, and writes the real file length."""
+    import xml.etree.ElementTree as ET
+    from src.core.database import db
+    from src.core.parser import normalize_link
+    from src.core.project_manager import project_manager
+
+    real_get = db.get_setting
+    monkeypatch.setattr(db, "get_setting", lambda key, default=None: default if key == "timeline_framerate" else real_get(key, default))
+
+    auto_proj_path = project_manager.get_auto_project_path("MCP_Footage.docx")
+    if os.path.exists(auto_proj_path):
+        os.remove(auto_proj_path)
+    view = WorkspaceView()
+    pipe_name = "knot-test-mcp-pipe-footage"
+    view.mcp_ipc_server.stop()
+    assert view.mcp_ipc_server.start(pipe_name=pipe_name) is True
+
+    link = "https://drive.google.com/file/d/1BRIDGEFOOTAGEcccccccc/view"
+    path = str(tmp_path / "short.mp4")
+    with open(path, "wb") as f:
+        f.write(b"0" * 1024)
+    st = os.stat(path)
+    db.store_local_media_probe(
+        file_path=path, file_size=st.st_size, mtime=st.st_mtime, duration_seconds=104.0, duration_display="1:44",
+        width=3840, height=2160, resolution="4k", frame_rate=23.976, audio_channels=2, sample_rate=44100,
+        video_codec="h264", audio_codec="aac", start_time=0.0, start_timecode=None, is_vfr=False, avg_frame_rate=23.976,
+    )
+    item = ScriptItem(
+        id="item-footage", row_index=1, raw_timestamp="1:40 - 1:50", start_timecode="00:01:40:00", start_seconds=100.0,
+        end_timecode="00:01:50:00", end_seconds=110.0, duration_seconds=10.0, duration_display="10s",
+        text="@editor play 1:40 - 1:50", meta="CLIP 1", sync_id=1, links=[link],
+    )
+    doc = DocumentState(
+        id="doc-mcp-footage", file_signature="sig-mcp-footage", name="MCP_Footage.docx",
+        file_path=str(tmp_path / "MCP_Footage.docx"), raw_html="", items=[item], blocks=[], links=[link],
+    )
+    view.load_document(doc)
+    view.linked_footage = {normalize_link(link): path}
+
+    def rpc(method, params, rid):
+        return handle_mcp_request({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}, pipe_name=pipe_name)
+
+    def call(name, args, rid):
+        return json.loads(rpc("tools/call", {"name": name, "arguments": args}, rid)["result"]["content"][0]["text"])
+
+    listed = {t["name"]: t for t in rpc("tools/list", {}, 0)["result"]["tools"]}
+    assert "get_footage_details" in listed and "BEFORE" in listed["get_footage_details"]["description"]
+
+    rep = call("get_footage_details", {}, 1)
+    assert rep["sequence"]["fps"] == 30.0 and rep["sequence"]["width"] == 1920 and rep["sequence"]["height"] == 1080
+    clip = rep["clips"][0]
+    assert clip["duration_seconds"] == 104.0 and clip["resolution"] == "3840x2160" and clip["linked"] and clip["readable"]
+    assert clip["cut_fits"] is False and rep["problem_count"] == 1 and "past the end" in rep["problems"][0]["issue"]
+
+    masked = call("get_masked_script_and_aroll", {}, 2)
+    f = masked["aroll_manifest"][0]["footage"]
+    assert f["duration_seconds"] == 104.0 and f["cut_fits"] is False
+    assert call("get_workspace_status", {}, 3)["sequence"]["pixel_aspect"].startswith("square")
+
+    call("simulate_aroll_lock", {"locks": [{"row_index": 1, "vo_cut_after_sec": 0.0, "vo_resume_sec": 0.0, "vo_status": "LOCKED"}]}, 4)
+    out = call("trigger_xml_export", {"output_path": str(tmp_path / "footage.xml")}, 5)
+    assert out["sequence"]["fps"] == 30.0
+    assert out["footage_warnings"][0]["row_index"] == 1 and "trimmed" in out["footage_note"]
+    xml = open(out["exported_xml_path"], encoding="utf-8").read().split("<!DOCTYPE xmeml>\n", 1)[1]
+    root = ET.fromstring(xml)
+    assert root.find("sequence/rate/timebase").text == "30"
+    assert {int(x.find("duration").text) for x in root.iter("file") if x.find("duration") is not None} == {104 * 30}
+
+    view.mcp_ipc_server.stop()
+    view.close()
+    view.deleteLater()
+    qapp.processEvents()
+    if os.path.exists(auto_proj_path):
+        os.remove(auto_proj_path)

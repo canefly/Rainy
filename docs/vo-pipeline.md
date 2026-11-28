@@ -134,7 +134,7 @@ Code: [`src/core/vo_review.py`](../src/core/vo_review.py) (rules, `compute_kept_
 
 **What the export tells the AI:** `vo_mode`, `vo_clip_count`, `silence_deleted_sec`, `dropped_by_review_sec`, `snapped_cuts`, `open_review_flags`, `review_note`.
 
-**The two clocks in the MCP:** `get_vo_segments` returns a `time_clocks` note and the `cut_points`. The SOP ([`src/core/instructions.md`](../src/core/instructions.md), section B2) explains with a table that lock times are always global, and that the AI's only timing job is choosing which gaps get A-roll.
+**The two clocks in the MCP:** `get_vo_segments` returns a `time_clocks` note and the `cut_points`. The `vo-clips` guide (served by the `get_guide` tool, written in [`src/core/instructions.md`](../src/core/instructions.md)) explains with a table that lock times are always global, and that the AI's only timing job is choosing which gaps get A-roll.
 
 Code: [`src/core/vo_assembly.py`](../src/core/vo_assembly.py) (cut model, cut points, snapping, MCP helpers), `build_default_assembly_segments_from_locks` / `generate_assembled_fcp_xml` in [`src/core/xml_exporter.py`](../src/core/xml_exporter.py), and the MCP handlers in [`src/ui/views/workspace_view.py`](../src/ui/views/workspace_view.py).
 

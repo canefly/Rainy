@@ -580,6 +580,279 @@ def _count_lifetime_stats_once(file_name: str, doc: DocumentState) -> None:
         pass
 
 
+TRIGGER_REGEX = re.compile(r'@?editor\s*[:;]?\s*.*(play|pay|lay|pla|ply|insert|inset|insrt|inst|show|use|using|clip|roll|cut|add)', re.IGNORECASE)
+# Strictly require colons in timestamp parts to avoid eating episode/season numbers like S10E20
+GLOBAL_TIME_REGEX = re.compile(
+    r'(?:\(?((?:\d{1,2}:)?\d{1,2}:\d{2}(?::\d{2})?)\)?\s*(?:[-–—]|to)\s*\(?((?:\d{1,2}:)?\d{1,2}:\d{2}(?::\d{2})?)\)?)|(?:\(?((?:\d{1,2}:)?\d{1,2}:\d{2}(?::\d{2})?)\)?)',
+    re.IGNORECASE
+)
+
+
+def _frames_fraction(raw: str, frame_base: int) -> float:
+    """The frame part of an HH:MM:SS:FF timestamp as seconds (0 for MM:SS and H:MM:SS)."""
+    parts = (raw or "").replace('(', '').replace(')', '').strip().split(':')
+    if len(parts) == 4 and parts[3].isdigit():
+        return int(parts[3]) / max(1, int(frame_base))
+    return 0.0
+
+
+def fallback_frame_base() -> int:
+    """Frame base for reading a script timestamp's frames: the project's timeline frame rate (default 30)."""
+    try:
+        return max(1, int(round(float(db.get_setting("timeline_framerate", "30")))))
+    except (ValueError, TypeError):
+        return 30
+
+def extract_script_items(lines: List[Dict[str, Any]], existing_doc: Optional[DocumentState],
+                         overrides: Dict[str, Any], frame_base: int = 24):
+    """Finds every A-roll cue (timestamp + link) in a list of script lines.
+
+    `lines` are paragraph dicts: text, spans, hiddenLinks, origIndex, isEditorLine. They come from the .docx on a
+    parse, and from the editor's blocks when the script is saved, so both go through the same extraction.
+    A timestamp's frame part (HH:MM:SS:FF) is read at `frame_base` frames per second.
+    Returns (items, notes, warnings, links_set).
+    """
+    items: List[ScriptItem] = []
+    links_set = set()
+    notes: List[EditorNote] = []
+    warnings: List[str] = []
+    processed_line_indices = set()
+
+    trigger_regex = TRIGGER_REGEX
+    global_time_regex = GLOBAL_TIME_REGEX
+
+    def process_match(match, pivot_i: int, lines_arr: List[Dict[str, Any]], meta: str, sync_id: int):
+        g1, g2, g3 = match
+
+        start_str = None
+        end_str = None
+        start_sec = 0
+        end_sec = 0
+        is_single = False
+        raw_ts = ""
+
+        if g1:
+            start_str, start_sec = process_time_raw(g1)
+            start_sec += _frames_fraction(g1, frame_base)
+            end_str, end_sec = process_time_raw(g2)
+            end_sec += _frames_fraction(g2, frame_base)
+            raw_ts = f"{g1} - {g2}"
+        elif g3:
+            start_str, start_sec = process_time_raw(g3)
+            start_sec += _frames_fraction(g3, frame_base)
+            is_single = True
+            raw_ts = g3
+
+        if not start_str:
+            return
+
+        duration = max(0, end_sec - start_sec) if not is_single and end_str else 0
+
+        # Find line index matching sync_id
+        t_idx = None
+        for idx, line in enumerate(lines_arr):
+            if line["origIndex"] == sync_id:
+                t_idx = idx
+                break
+        pivot_idx = t_idx if t_idx is not None else pivot_i
+
+        # Search offsets [0, -1, 1, 2, 3, 4] for associated link
+        found_link = None
+        for offset in [0, -1, 1, 2, 3, 4]:
+            k = pivot_idx + offset
+            if 0 <= k < len(lines_arr):
+                check_line = lines_arr[k]
+                if "spans" in check_line:
+                    for s in check_line["spans"]:
+                        if s.get("link"):
+                            found_link = s["link"]
+                            break
+                if not found_link and 'http' in check_line["text"]:
+                    url_match = re.search(r'(https?:\/\/[^\s]+)', check_line["text"])
+                    if url_match:
+                        found_link = url_match.group(1)
+                if not found_link and check_line.get("hiddenLinks"):
+                    found_link = check_line["hiddenLinks"][0]
+                if found_link:
+                    break
+
+        norm_link = normalize_link(found_link) if found_link else None
+        if norm_link:
+            links_set.add(norm_link)
+
+        row_idx = len(items) + 1
+        item_id = str(uuid.uuid4())
+
+        # Check existing database overrides
+        if item_id in overrides:
+            ov = overrides[item_id]
+            start_str = ov.get("start_tc") or start_str
+            end_str = ov.get("end_tc") or end_str
+
+        # Duration display
+        whole = int(duration)
+        if whole >= 60:
+            mins = whole // 60
+            secs = whole % 60
+            dur_disp = f"{mins}m {secs}s" if secs > 0 else f"{mins}m"
+        elif whole > 0:
+            dur_disp = f"{whole}s"
+        else:
+            dur_disp = "--"
+
+        item_links = [norm_link] if norm_link else []
+        checked_links = existing_doc.checked_links if existing_doc else {}
+        is_checked = any(checked_links.get(l, False) for l in item_links)
+
+        items.append(ScriptItem(
+            id=item_id,
+            row_index=row_idx,
+            raw_timestamp=raw_ts,
+            start_timecode=start_str,
+            start_seconds=float(start_sec),
+            end_timecode=end_str or "",
+            end_seconds=float(end_sec),
+            duration_seconds=float(duration),
+            duration_display=dur_disp,
+            text=lines_arr[pivot_idx]["text"],
+            meta=meta,
+            is_single=is_single,
+            sync_id=sync_id,
+            links=item_links,
+            is_checked=is_checked
+        ))
+
+    for i, line_obj in enumerate(lines):
+        text_line = line_obj["text"]
+
+        if line_obj["isEditorLine"]:
+            if trigger_regex.search(text_line):
+                found_timestamp = False
+                found_meta = "Clip"
+
+                # Search metadata (S01E02) nearby
+                for m in range(max(0, i - 3), min(i + 3, len(lines))):
+                    meta_check = lines[m]["text"]
+                    full_match = re.search(r'S(\d+)\s*E(\d+)|Season\s*(\d+)|Episode\s*(\d+)', meta_check, re.IGNORECASE)
+                    if full_match:
+                        s = full_match.group(1) or full_match.group(3)
+                        e = full_match.group(2) or full_match.group(4)
+                        if not s or not e:
+                            s_m = re.search(r'S(\d+)|Season\s*(\d+)', meta_check, re.IGNORECASE)
+                            e_m = re.search(r'E(\d+)|Episode\s*(\d+)', meta_check, re.IGNORECASE)
+                            s = s_m.group(1) if s_m else None
+                            e = e_m.group(1) if e_m else None
+                        if s and e:
+                            found_meta = f"S{str(s).zfill(2)}E{str(e).zfill(2)}"
+                            break
+
+                search_limit = min(i + 6, len(lines))
+                for j in range(i, search_limit):
+                    sub_line_obj = lines[j]
+                    if j > i and trigger_regex.search(sub_line_obj["text"]):
+                        break
+
+                    matches = global_time_regex.findall(sub_line_obj["text"])
+                    if matches:
+                        found_timestamp = True
+                        for match in matches:
+                            processed_line_indices.add(sub_line_obj["origIndex"])
+                            process_match(match, i, lines, found_meta, sub_line_obj["origIndex"])
+
+                if not found_timestamp:
+                    warnings.append("Found @editor tag but no timestamp. Moved to Editor's Notes.")
+                    notes.append(EditorNote(
+                        id=str(uuid.uuid4()),
+                        block_id=line_obj["origIndex"],
+                        text=text_line
+                    ))
+            else:
+                context = (text_line[:60] + '...') if len(text_line) > 60 else text_line
+                warnings.append(f"Ignored Unknown Command: \"{context}\". Moved to Editor's Notes.")
+                notes.append(EditorNote(
+                    id=str(uuid.uuid4()),
+                    block_id=line_obj["origIndex"],
+                    text=text_line
+                ))
+
+        if line_obj["origIndex"] not in processed_line_indices:
+            matches = global_time_regex.findall(text_line)
+            if matches:
+                has_link_nearby = False
+                for k in range(max(0, i - 1), min(i + 2, len(lines))):
+                    if 'http' in lines[k]["text"] or lines[k]["hiddenLinks"]:
+                        has_link_nearby = True
+                        break
+
+                if has_link_nearby:
+                    for match in matches:
+                        processed_line_indices.add(line_obj["origIndex"])
+                        fallback_meta = "Clip"
+                        for m in range(max(0, i - 2), min(i + 2, len(lines))):
+                            meta_check = lines[m]["text"]
+                            meta_match = re.search(r'S(\d+)\s*E(\d+)', meta_check, re.IGNORECASE)
+                            if meta_match:
+                                fallback_meta = f"S{meta_match.group(1).zfill(2)}E{meta_match.group(2).zfill(2)}"
+                                break
+                        process_match(match, i, lines, fallback_meta, line_obj["origIndex"])
+
+        if line_obj["hiddenLinks"]:
+            for link in line_obj["hiddenLinks"]:
+                links_set.add(normalize_link(link))
+
+    # Reconcile new items & notes with existing_doc so checked states and IDs survive re-parses
+    if existing_doc:
+        unmatched_prev_items = list(existing_doc.items)
+        for new_item in items:
+            matched_prev = None
+            # 1. Exact (sync_id, raw_timestamp) match
+            for prev in unmatched_prev_items:
+                if prev.sync_id == new_item.sync_id and prev.raw_timestamp == new_item.raw_timestamp:
+                    matched_prev = prev
+                    break
+            # 2. Same (start_timecode, end_timecode, meta)
+            if not matched_prev:
+                for prev in unmatched_prev_items:
+                    if (prev.start_timecode == new_item.start_timecode and
+                        prev.end_timecode == new_item.end_timecode and
+                        prev.meta == new_item.meta):
+                        matched_prev = prev
+                        break
+            # 3. Same sync_id (when timestamp on that line was edited)
+            if not matched_prev:
+                for prev in unmatched_prev_items:
+                    if prev.sync_id == new_item.sync_id:
+                        matched_prev = prev
+                        break
+
+            if matched_prev:
+                unmatched_prev_items.remove(matched_prev)
+                new_item.id = matched_prev.id
+                new_item.is_checked = matched_prev.is_checked or new_item.is_checked
+                if new_item.id in overrides:
+                    ov = overrides[new_item.id]
+                    new_item.start_timecode = ov.get("start_tc") or new_item.start_timecode
+                    new_item.end_timecode = ov.get("end_tc") or new_item.end_timecode
+
+        unmatched_prev_notes = list(existing_doc.notes)
+        for new_note in notes:
+            matched_n = None
+            for prev_n in unmatched_prev_notes:
+                if prev_n.block_id == new_note.block_id and prev_n.text == new_note.text:
+                    matched_n = prev_n
+                    break
+            if not matched_n:
+                for prev_n in unmatched_prev_notes:
+                    if prev_n.text == new_note.text:
+                        matched_n = prev_n
+                        break
+            if matched_n:
+                unmatched_prev_notes.remove(matched_n)
+                new_note.id = matched_n.id
+                new_note.is_checked = matched_n.is_checked
+
+    return items, notes, warnings, links_set
+
 def parse_docx_file(file_path: str, progress_callback=None, previous_doc: Optional[DocumentState] = None, fresh: bool = False) -> DocumentState:
     """
     Parses a DOCX file using the authentic Python sidecar engine logic from the original React app.
@@ -782,244 +1055,7 @@ def parse_docx_file(file_path: str, progress_callback=None, previous_doc: Option
             "headerLevel": header_level
         })
 
-    items: List[ScriptItem] = []
-    links_set = set()
-    notes: List[EditorNote] = []
-    warnings: List[str] = []
-    processed_line_indices = set()
-
-    trigger_regex = re.compile(r'@?editor\s*[:;]?\s*.*(play|pay|lay|pla|ply|insert|inset|insrt|inst|show|use|using|clip|roll|cut|add)', re.IGNORECASE)
-    # Strictly require colons in timestamp parts to avoid eating episode/season numbers like S10E20
-    global_time_regex = re.compile(
-        r'(?:\(?((?:\d{1,2}:)?\d{1,2}:\d{2}(?::\d{2})?)\)?\s*(?:[-–—]|to)\s*\(?((?:\d{1,2}:)?\d{1,2}:\d{2}(?::\d{2})?)\)?)|(?:\(?((?:\d{1,2}:)?\d{1,2}:\d{2}(?::\d{2})?)\)?)',
-        re.IGNORECASE
-    )
-
-    def process_match(match, pivot_i: int, lines_arr: List[Dict[str, Any]], meta: str, sync_id: int):
-        g1, g2, g3 = match
-
-        start_str = None
-        end_str = None
-        start_sec = 0
-        end_sec = 0
-        is_single = False
-        raw_ts = ""
-
-        if g1:
-            start_str, start_sec = process_time_raw(g1)
-            end_str, end_sec = process_time_raw(g2)
-            raw_ts = f"{g1} - {g2}"
-        elif g3:
-            start_str, start_sec = process_time_raw(g3)
-            is_single = True
-            raw_ts = g3
-
-        if not start_str:
-            return
-
-        duration = max(0, end_sec - start_sec) if not is_single and end_str else 0
-
-        # Find line index matching sync_id
-        t_idx = None
-        for idx, line in enumerate(lines_arr):
-            if line["origIndex"] == sync_id:
-                t_idx = idx
-                break
-        pivot_idx = t_idx if t_idx is not None else pivot_i
-
-        # Search offsets [0, -1, 1, 2, 3, 4] for associated link
-        found_link = None
-        for offset in [0, -1, 1, 2, 3, 4]:
-            k = pivot_idx + offset
-            if 0 <= k < len(lines_arr):
-                check_line = lines_arr[k]
-                if "spans" in check_line:
-                    for s in check_line["spans"]:
-                        if s.get("link"):
-                            found_link = s["link"]
-                            break
-                if not found_link and 'http' in check_line["text"]:
-                    url_match = re.search(r'(https?:\/\/[^\s]+)', check_line["text"])
-                    if url_match:
-                        found_link = url_match.group(1)
-                if not found_link and check_line.get("hiddenLinks"):
-                    found_link = check_line["hiddenLinks"][0]
-                if found_link:
-                    break
-
-        norm_link = normalize_link(found_link) if found_link else None
-        if norm_link:
-            links_set.add(norm_link)
-
-        row_idx = len(items) + 1
-        item_id = str(uuid.uuid4())
-
-        # Check existing database overrides
-        if item_id in overrides:
-            ov = overrides[item_id]
-            start_str = ov.get("start_tc") or start_str
-            end_str = ov.get("end_tc") or end_str
-
-        # Duration display
-        if duration >= 60:
-            mins = duration // 60
-            secs = duration % 60
-            dur_disp = f"{mins}m {secs}s" if secs > 0 else f"{mins}m"
-        elif duration > 0:
-            dur_disp = f"{duration}s"
-        else:
-            dur_disp = "--"
-
-        item_links = [norm_link] if norm_link else []
-        checked_links = existing_doc.checked_links if existing_doc else {}
-        is_checked = any(checked_links.get(l, False) for l in item_links)
-
-        items.append(ScriptItem(
-            id=item_id,
-            row_index=row_idx,
-            raw_timestamp=raw_ts,
-            start_timecode=start_str,
-            start_seconds=float(start_sec),
-            end_timecode=end_str or "",
-            end_seconds=float(end_sec),
-            duration_seconds=float(duration),
-            duration_display=dur_disp,
-            text=lines_arr[pivot_idx]["text"],
-            meta=meta,
-            is_single=is_single,
-            sync_id=sync_id,
-            links=item_links,
-            is_checked=is_checked
-        ))
-
-    for i, line_obj in enumerate(lines):
-        text_line = line_obj["text"]
-
-        if line_obj["isEditorLine"]:
-            if trigger_regex.search(text_line):
-                found_timestamp = False
-                found_meta = "Clip"
-
-                # Search metadata (S01E02) nearby
-                for m in range(max(0, i - 3), min(i + 3, len(lines))):
-                    meta_check = lines[m]["text"]
-                    full_match = re.search(r'S(\d+)\s*E(\d+)|Season\s*(\d+)|Episode\s*(\d+)', meta_check, re.IGNORECASE)
-                    if full_match:
-                        s = full_match.group(1) or full_match.group(3)
-                        e = full_match.group(2) or full_match.group(4)
-                        if not s or not e:
-                            s_m = re.search(r'S(\d+)|Season\s*(\d+)', meta_check, re.IGNORECASE)
-                            e_m = re.search(r'E(\d+)|Episode\s*(\d+)', meta_check, re.IGNORECASE)
-                            s = s_m.group(1) if s_m else None
-                            e = e_m.group(1) if e_m else None
-                        if s and e:
-                            found_meta = f"S{str(s).zfill(2)}E{str(e).zfill(2)}"
-                            break
-
-                search_limit = min(i + 6, len(lines))
-                for j in range(i, search_limit):
-                    sub_line_obj = lines[j]
-                    if j > i and trigger_regex.search(sub_line_obj["text"]):
-                        break
-
-                    matches = global_time_regex.findall(sub_line_obj["text"])
-                    if matches:
-                        found_timestamp = True
-                        for match in matches:
-                            processed_line_indices.add(sub_line_obj["origIndex"])
-                            process_match(match, i, lines, found_meta, sub_line_obj["origIndex"])
-
-                if not found_timestamp:
-                    warnings.append("Found @editor tag but no timestamp. Moved to Editor's Notes.")
-                    notes.append(EditorNote(
-                        id=str(uuid.uuid4()),
-                        block_id=line_obj["origIndex"],
-                        text=text_line
-                    ))
-            else:
-                context = (text_line[:60] + '...') if len(text_line) > 60 else text_line
-                warnings.append(f"Ignored Unknown Command: \"{context}\". Moved to Editor's Notes.")
-                notes.append(EditorNote(
-                    id=str(uuid.uuid4()),
-                    block_id=line_obj["origIndex"],
-                    text=text_line
-                ))
-
-        if line_obj["origIndex"] not in processed_line_indices:
-            matches = global_time_regex.findall(text_line)
-            if matches:
-                has_link_nearby = False
-                for k in range(max(0, i - 1), min(i + 2, len(lines))):
-                    if 'http' in lines[k]["text"] or lines[k]["hiddenLinks"]:
-                        has_link_nearby = True
-                        break
-
-                if has_link_nearby:
-                    for match in matches:
-                        processed_line_indices.add(line_obj["origIndex"])
-                        fallback_meta = "Clip"
-                        for m in range(max(0, i - 2), min(i + 2, len(lines))):
-                            meta_check = lines[m]["text"]
-                            meta_match = re.search(r'S(\d+)\s*E(\d+)', meta_check, re.IGNORECASE)
-                            if meta_match:
-                                fallback_meta = f"S{meta_match.group(1).zfill(2)}E{meta_match.group(2).zfill(2)}"
-                                break
-                        process_match(match, i, lines, fallback_meta, line_obj["origIndex"])
-
-        if line_obj["hiddenLinks"]:
-            for link in line_obj["hiddenLinks"]:
-                links_set.add(normalize_link(link))
-
-    # Reconcile new items & notes with existing_doc so checked states and IDs survive re-parses
-    if existing_doc:
-        unmatched_prev_items = list(existing_doc.items)
-        for new_item in items:
-            matched_prev = None
-            # 1. Exact (sync_id, raw_timestamp) match
-            for prev in unmatched_prev_items:
-                if prev.sync_id == new_item.sync_id and prev.raw_timestamp == new_item.raw_timestamp:
-                    matched_prev = prev
-                    break
-            # 2. Same (start_timecode, end_timecode, meta)
-            if not matched_prev:
-                for prev in unmatched_prev_items:
-                    if (prev.start_timecode == new_item.start_timecode and
-                        prev.end_timecode == new_item.end_timecode and
-                        prev.meta == new_item.meta):
-                        matched_prev = prev
-                        break
-            # 3. Same sync_id (when timestamp on that line was edited)
-            if not matched_prev:
-                for prev in unmatched_prev_items:
-                    if prev.sync_id == new_item.sync_id:
-                        matched_prev = prev
-                        break
-
-            if matched_prev:
-                unmatched_prev_items.remove(matched_prev)
-                new_item.id = matched_prev.id
-                new_item.is_checked = matched_prev.is_checked or new_item.is_checked
-                if new_item.id in overrides:
-                    ov = overrides[new_item.id]
-                    new_item.start_timecode = ov.get("start_tc") or new_item.start_timecode
-                    new_item.end_timecode = ov.get("end_tc") or new_item.end_timecode
-
-        unmatched_prev_notes = list(existing_doc.notes)
-        for new_note in notes:
-            matched_n = None
-            for prev_n in unmatched_prev_notes:
-                if prev_n.block_id == new_note.block_id and prev_n.text == new_note.text:
-                    matched_n = prev_n
-                    break
-            if not matched_n:
-                for prev_n in unmatched_prev_notes:
-                    if prev_n.text == new_note.text:
-                        matched_n = prev_n
-                        break
-            if matched_n:
-                unmatched_prev_notes.remove(matched_n)
-                new_note.id = matched_n.id
-                new_note.is_checked = matched_n.is_checked
+    items, notes, warnings, links_set = extract_script_items(lines, existing_doc, overrides, fallback_frame_base())
 
     unique_links = list(links_set)
     link_colors = generate_link_colors(unique_links)

@@ -19,11 +19,11 @@ def conform_is_on() -> bool:
 
 
 def fallback_nominal() -> int:
-    """Frame base for footage-less items: the project's timeline frame rate setting (default 23.976 -> 24)."""
+    """Frame base for footage-less items: the project's timeline frame rate setting (default 30)."""
     try:
-        return max(1, int(round(float(db.get_setting("timeline_framerate", "23.976")))))
+        return max(1, int(round(float(db.get_setting("timeline_framerate", "30")))))
     except (ValueError, TypeError):
-        return 24
+        return 30
 
 
 def footage_path_for_item(item, linked_footage: Optional[Dict[str, str]]) -> str:

@@ -22,7 +22,7 @@ What changed (code: `timecode_engine.py` "One timecode model", `item_times.py`, 
 - **One resolver** (`resolve_times`, `item_times.resolve_item`) gives cards, clipboard, trimmer, MCP and XML the same numbers. Not conformed: the script's own text (e.g. `20:52`). Conformed: a Premiere timecode from exact seconds.
 - **Right-click a card timestamp -> Edit timestamp.** Also right-click In / Out in the A-roll trimmer. The dialog says which form it is (Premiere timecode or script time). Bad input and Out-before-In are rejected. `TimelineCard.item_timecode_changed`, which nothing ever emitted, is replaced by `item_times_edited`.
 - **Trimmer** shows In / Out / playhead in the same form as the cards, redraws when the switch is flipped, and stores exact seconds. With conform off it now shows script time (it used to show an NTSC frame-counted timecode that differed from the card).
-- **MCP:** `get_workspace_status` and `get_masked_script_and_aroll` report `auto_conform_smpte` and a `timestamp_note`. Every A-roll cue has `smpte_in/out` (as the editor sees them), `script_in/out`, `conformed`, and `in_frame/out_frame` (exactly what the XML uses). Instructions (section F) tell the AI never to "correct" a time the editor set.
+- **MCP:** `get_workspace_status` and `get_masked_script_and_aroll` report `auto_conform_smpte` and a `timestamp_note`. Every A-roll cue has `smpte_in/out` (as the editor sees them), `script_in/out`, `conformed`, and `in_frame/out_frame` (exactly what the XML uses). Instructions (the `timestamps` guide) tell the AI never to "correct" a time the editor set.
 - **XML bug found: NTSC drift.** The old exporter counted script seconds in *nominal* frames (24) while the timeline runs at 23.976. At 20:52 the clip started at frame 30048 (1253.25 s) instead of 30018 (1252.0 s): 1.25 s late, growing about 3.6 s per hour of footage.
 - **ONE switch, no hidden always-on fix (decided after review).** The drift correction is part of Auto-conform, not separate from it, so the editor can always get the writer's raw numbers back:
   - **OFF:** cards, copy, trimmer, AI and XML all use the script writer's numbers exactly as written. In the XML, 20:52 is timecode 00:20:52:00 = frame 30048, as the old exporter did. No correction, no offset.
@@ -36,6 +36,35 @@ What changed (code: `timecode_engine.py` "One timecode model", `item_times.py`, 
 4. Trimmer: play a cut, mark In, and confirm the number shown matches the card.
 
 Tests: `tests/test_timecode_model.py` (round trips, switch and footage, edit survives the switch, XML NTSC frames and offset, overrides keep seconds, right-click, edit dialog, trimmer, MCP on/off and edited times).
+
+## Interlude status: XML sequence settings and real footage facts — built, NOT yet verified in Premiere
+
+Asked for between Phase 3 and 4: Premiere often imported the XML with odd sequence settings, and a footage clip's source monitor did not span the real file.
+
+- **Sequence is always 30 fps / 1920x1080 / square pixels / progressive / 48 kHz stereo / non-drop timecode.** `xml_exporter._sequence_head` writes all of it (rate, `timecode` NDF, frame size, `anamorphic FALSE`, `pixelaspectratio square`, `fielddominance none`, `colordepth`, audio rate and channels) for both the A-roll XML and the assembled (AI) XML. Before, pixel aspect, field order and the sequence timecode were left out, so Premiere guessed. Drop-frame is only written for NTSC 29.97/59.94.
+- **Default frame rate is 30** everywhere it used to be 23.976 (XML export, MCP default, Preferences' "Fallback Sequence Framerate", the script-frame base). A rate the editor explicitly chose in Preferences still wins; the MCP `fps` argument is for an explicit request only. The Preferences list marks 30 as "Default".
+- **Real file length in the XML.** Cause of the "source doesn't span the real file" bug: the A-roll XML invented each file's length as "last cut + 10 s", and the assembled XML padded the real length by 10 s past the last cut and then took the larger. Both now write the file's probed length (rounded down so it never claims a frame that isn't there). Only an unreadable file falls back to "just past the last cut". `src/core/footage_info.py` is the one place that reads a file (via the cached ffprobe).
+- **Cuts past the end of a file** are trimmed to the last real frame and reported (`footage_warnings` in `trigger_xml_export`, with row and file); the AI is told to fix or report them, never export silently.
+- **The AI reads the footage before it cuts.** New MCP tool `get_footage_details` (real duration, fps, resolution, audio, VFR, where each cut lands inside its file, `cut_fits`, a flat `problems` list, and the `sequence` the XML will use). Every cue in `get_masked_script_and_aroll` also carries a `footage` block, and `get_workspace_status` / `trigger_xml_export` report the `sequence`. Instructions: the `footage` guide (read the footage first, mandatory step in the `assembly` guide).
+- Tests: `tests/test_xml_sequence_and_footage.py` (10).
+- **To verify in Premiere:** (1) import an XML: Sequence Settings should read Timebase 30, 1920x1080, Square Pixels, No Fields, 30 fps timecode, 48000 Hz. (2) Double-click a clip, open it in the Source monitor: its length should equal the real file. (3) A clip cut near the end of its file: no offline/short media.
+- Not done: the Preview File Format / Codec (QuickTime ProRes in the dialog) is not part of the XML format, so Premiere's own default applies. Files still declare the sequence's frame rate rather than their own (kept so cut frames stay consistent); if Premiere shows a rate mismatch on clips, the file `<rate>` is the thing to change.
+
+## Phase 3 status: built (decisions: newer edit wins; ask only before removing cards; card edits always rewrite the script)
+
+One rule: **whichever side you changed last wins, and the other follows.** Code: `src/core/script_sync.py`.
+
+- **Script -> cards (Save in the script editor).** The editor's blocks go through the same item extraction as a .docx parse (`parser.extract_script_items`, split out of `parse_docx_file`). Cards are matched to the old ones by the existing reconcile, so a card keeps its id, check, trims and VO lock.
+  - Timestamp text on that line **unchanged** -> the card keeps everything, including hand edits and exact (sub-frame) times.
+  - Timestamp text **retyped** -> the script's new time replaces the card's, and the stored hand edit for that card is deleted (so it can't come back on reload).
+  - Timestamp line **deleted** -> its card is removed. Only this case asks first ("Remove N cards?", `sync_confirm.py`); Cancel keeps the script editor open with the edits intact (`ScriptViewer.pre_save_check`).
+  - **New** timestamp line (needs a link) -> a new card. New paragraphs get block ids.
+  - Outline, link list, link colours (existing ones kept), note list and the script HTML are rebuilt; VO-vs-script diffs for edited or deleted paragraphs are dropped (they no longer describe the text).
+- **Cards -> script.** Any card time edit (right-click Edit timestamp, or the A-roll refiner) rewrites that timestamp in its script line in the writer's own style (`6:37` stays `M:SS`, `06:37` stays `MM:SS`, needs-frames becomes `HH:MM:SS:FF`), keeps the paragraph's styling and link, and updates `item.raw_timestamp`. The viewer redraws once after a burst of trims. A card edit made **while the script editor is open** is held and written at Save unless the editor retyped that same timestamp (then the script's version is the newer one and wins).
+- **Frames in a script timestamp** (`HH:MM:SS:FF`) used to be dropped by the parser. They are now read, and written, at the project's frame-rate setting (Preferences, default 23.976 -> 24).
+- **Conflict visibility (original item 4) is no longer needed:** with write-back on, the script and the cards cannot disagree, so there is no "original value" to show.
+- Not built: a setting to turn write-back off (decision was "always").
+- Tests: `tests/test_script_sync.py` (13): style round trips, link and styling kept, exact times survive a re-save, retyped time wins and its stale override is dropped, delete/add cards, plan changes nothing until applied, workspace Save, Cancel keeps the editor open, card edit while editing.
 
 ## Phase 1 status: built
 
@@ -133,7 +162,7 @@ Phases are ordered so each ships alone and nothing is rebuilt on a guess. Every 
 4. MCP: `get_masked_script_and_aroll` and `get_workspace_status` report `script_in/out`, `premiere_tc_in/out`, and `times_used_for_xml` explicitly, and the description stops calling the raw value "conformed". The auto-conform setting is documented as display and copy only, unless the experiment says otherwise.
 5. Tests: same item gives the same numbers on card, clipboard, MCP and XML; toggling conform changes display and copy only (or the XML, if decision 3 says so, but then visibly).
 
-### Phase 3: one edit path, and keep script and cards in sync (cause A + C)
+### Phase 3: one edit path, and keep script and cards in sync (cause A + C) — BUILT, see "Phase 3 status" above
 1. **Card timestamp editing:** right-click a card timestamp (and double-click) -> "Edit timestamp...", plus numeric In/Out entry in the trimmer's Edit mode. This finally gives `item_timecode_changed` an emitter. Applies decision 2. Edits write the trim override, update the card and the displayed conformed value, and mark the card "edited" with reset.
 2. **Script text -> cards:** on Save in edit mode, re-derive items from the edited blocks (reuse the item extraction in `parse_docx_file` as a function over blocks, with the same reconcile), then refresh cards. Timestamps typed in the script now show on the card.
 3. **Cards -> script text (optional, behind a setting):** when you trim or edit a card, offer to write the new value back into the script paragraph so the script reads what you decided. Default off.

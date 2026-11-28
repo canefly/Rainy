@@ -73,6 +73,11 @@ class WorkspaceView(QWidget):
         self.script_viewer.add_note_requested.connect(self._on_add_custom_note)
         self.script_viewer.copy_feedback_requested.connect(self.copy_feedback_requested.emit)
         self.script_viewer.save_requested.connect(self._on_save_requested)
+        self.script_viewer.pre_save_check = self._confirm_script_sync
+        self._writeback_pending = set()         # card edits made while the script editor was open (see script_sync)
+        self._script_refresh_timer = QTimer(self)
+        self._script_refresh_timer.setSingleShot(True)
+        self._script_refresh_timer.timeout.connect(self._refresh_script_view)
         self.script_viewer.browser.verticalScrollBar().valueChanged.connect(self._on_script_scrolled)
         left_layout.addWidget(self.script_viewer, 1)
 
@@ -670,11 +675,11 @@ class WorkspaceView(QWidget):
         from ...core.database import db
 
         auto_conform = db.get_setting("auto_conform_smpte", "true").lower() == "true"
-        fallback_fps_str = db.get_setting("timeline_framerate", "23.976")
+        fallback_fps_str = db.get_setting("timeline_framerate", "30")
         try:
             fallback_fps = float(fallback_fps_str)
         except (ValueError, TypeError):
-            fallback_fps = 23.976
+            fallback_fps = 30.0
 
         if not auto_conform:
             return tc_str, f"Copied: {tc_str}"
@@ -758,14 +763,96 @@ class WorkspaceView(QWidget):
         self.schedule_save()
         self._recompute_stats()
 
+    # -- script <-> cards (see core/script_sync.py) ---------------------------------------------------------------
+    def _nominal_for_item(self, item) -> int:
+        from ...core import item_times
+        info = item_times.conform_info_for_item(item, getattr(self, "linked_footage", {}))
+        return info.nominal if info else item_times.fallback_nominal()
+
+    def _apply_pending_writebacks(self, blocks: list) -> list:
+        """Card times edited while the script editor was open are written into the editor's text now, unless the
+        editor retyped that very timestamp (then the script's version is the newer one and wins).
+        Returns [(item, previous_raw_timestamp)] so a cancelled save can put things back."""
+        from ...core.script_sync import write_times_into_blocks
+        touched = []
+        for item_id in list(self._writeback_pending):
+            item = next((i for i in self.current_doc.items if i.id == item_id), None)
+            if item is None:
+                continue
+            before = item.raw_timestamp
+            if write_times_into_blocks(blocks, item):
+                touched.append((item, before))
+        return touched
+
+    def _confirm_script_sync(self, edited_blocks: list) -> bool:
+        """Runs when Save is pressed in the script editor, before it closes: asks only when cards would be removed."""
+        if not self.current_doc:
+            return True
+        from ...core.script_sync import plan_script_sync
+        touched = self._apply_pending_writebacks(edited_blocks)
+        plan = plan_script_sync(self.current_doc, edited_blocks, self._nominal_for_item)
+        if plan.removed:
+            from ..components.sync_confirm import confirm_card_removal
+            if not confirm_card_removal(plan, self.window()):
+                for item, before in touched:
+                    item.raw_timestamp = before          # nothing was saved: the cards stay as they were
+                return False
+        return True
+
     def _on_save_requested(self, edited_blocks: list):
+        """Save in the script editor: the project file takes the new text, and the cards follow it."""
         if not self.current_doc:
             return
+        from ...core.script_sync import plan_script_sync, apply_script_sync
+        doc = self.current_doc
+        self._apply_pending_writebacks(edited_blocks)
+        self._writeback_pending.clear()
+        plan = plan_script_sync(doc, edited_blocks, self._nominal_for_item)
+        before = [(i.id, i.row_index, i.text, tuple(i.links), i.meta) for i in doc.items]
+        apply_script_sync(doc, plan)
+        cards_changed = before != [(i.id, i.row_index, i.text, tuple(i.links), i.meta) for i in doc.items] \
+            or plan.changes_cards
 
-        # Updates in-memory document blocks — project save file (.rainyproj) is the source of truth!
-        self.current_doc.blocks = edited_blocks
+        self.script_viewer.load_document_state(doc)
+        self.outline_panel.load_headings(doc.headings)
+        if cards_changed:
+            self.timeline_list.load_items(doc.items, doc.file_signature, doc.link_colors, getattr(self, "linked_footage", {}))
+        all_notes = doc.notes + doc.custom_notes
+        self.notes_drawer.load_notes(all_notes, doc.checked_notes)
+        self.links_drawer.load_links(doc.links, doc.checked_links, getattr(self, "linked_footage", {}))
+        self.notes_count_changed.emit(len(all_notes))
+        self.links_count_changed.emit(len(doc.links))
+        if doc.links and "pytest" not in sys.modules:
+            uncached = [lk for lk in doc.links if not unfurl_engine.has_cached(lk)]
+            if uncached:
+                unfurl_engine.request_batch_unfurl(uncached, session_id=self._session_id)
+        self._recompute_stats()
         self.schedule_save()
-        self.copy_feedback_requested.emit("Saved")
+        note = plan.summary()
+        self.copy_feedback_requested.emit(f"Saved ({note})" if note else "Saved")
+
+    def _write_item_into_script(self, item) -> bool:
+        """A card's time was edited: make the script line say the same. While the script editor is open the write is
+        held until Save (it can't change text the editor is typing in)."""
+        if not self.current_doc or item is None:
+            return False
+        if self.script_viewer.is_edit_mode:
+            self._writeback_pending.add(item.id)
+            return True
+        from ...core.script_sync import write_times_into_blocks
+        ok = write_times_into_blocks(self.current_doc.blocks, item)
+        if ok:
+            self._script_refresh_timer.start(500)       # one redraw after a burst of trims, not one per trim
+        return ok
+
+    def _refresh_script_view(self):
+        doc = self.current_doc
+        if not doc or self.script_viewer.is_edit_mode:
+            return
+        from ...core.parser import build_raw_html
+        doc.raw_html = build_raw_html(doc.blocks, doc.link_colors)
+        self.script_viewer.load_document_state(doc)
+        self.schedule_save()
 
     def _on_item_times_edited(self, item_id: str, in_sec: float, out_sec: float):
         """A card's timestamp was edited by hand. What was typed is the truth: stored as exact script seconds in the
@@ -787,6 +874,8 @@ class WorkspaceView(QWidget):
         card = self.timeline_list.card_widgets.get(item_id)
         if card is not None:
             card.refresh_times()
+        if not self._write_item_into_script(target_item):
+            self.copy_feedback_requested.emit("Card updated (its time wasn't found in the script text)")
         self.schedule_save()
         self._recompute_stats()
 
@@ -904,18 +993,16 @@ class WorkspaceView(QWidget):
         if not self.current_doc:
             raise RuntimeError("No script document is currently loaded in Rainy.")
 
+        from ...core import footage_info
+        from ...core.xml_exporter import default_sequence_fps
         fps_param = params.get("fps")
         if fps_param is not None:
             try:
                 fps = float(fps_param)
             except Exception:
-                fps = 30.0
+                fps = footage_info.SEQUENCE_FPS
         else:
-            fps_str = db.get_setting("timeline_framerate", "23.976")
-            try:
-                fps = float(fps_str)
-            except Exception:
-                fps = 23.976
+            fps = default_sequence_fps()       # 30 fps unless the editor chose another one in Preferences
 
         linked_map = getattr(self, "linked_footage", {}) or {}
 
@@ -932,6 +1019,7 @@ class WorkspaceView(QWidget):
                 "file_path": self.current_doc.file_path,
                 "file_signature": self.current_doc.file_signature,
                 "fps": fps,
+                "sequence": footage_info.sequence_settings(fps),
                 "auto_conform_smpte": conform_is_on(),
                 "footage_folder": getattr(self, "footage_folder", ""),
                 "total_links": len(self.current_doc.links),
@@ -971,6 +1059,10 @@ class WorkspaceView(QWidget):
             payload["vo_transcript_path"] = getattr(self.current_doc, "vo_transcript_path", "") or vo_manifest.get("vo_transcript_path", "")
             payload["vo_files_manifest"] = vo_manifest.get("files", [])
             return payload
+
+        elif action == "get_footage_details":
+            from ...core.xml_exporter import footage_report
+            return footage_report(self.current_doc, linked_map, fps)
 
         elif action == "get_vo_segments":
             from ...core.vo_engine import get_vo_manifest
@@ -1096,7 +1188,12 @@ class WorkspaceView(QWidget):
                     "A2": "A-Roll Native Audio Clips",
                 },
                 "fps": fps,
+                "sequence": footage_info.sequence_settings(fps),
                 **report,
+                "footage_note": (
+                    f"{len(report['footage_warnings'])} cut(s) ran past the end of their footage and were trimmed to it. "
+                    "Tell the editor which rows (footage_warnings)."
+                ) if report.get("footage_warnings") else "",
                 "review_note": review_note(report.get("open_review_flags", 0)),
             }
 
@@ -1235,6 +1332,8 @@ class WorkspaceView(QWidget):
                 card.apply_timecode_override(in_tc, out_tc)   # text only: parse it (HH:MM:SS:FF at the footage's base)
             else:
                 card._update_card_style()
+        if self.current_doc:
+            self._write_item_into_script(next((i for i in self.current_doc.items if i.id == item_id), None))
         self._has_pending_trim_changes = True
 
     def _on_trimmer_prev_card(self):

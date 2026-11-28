@@ -6,7 +6,7 @@ from .models import DocumentState, ScriptItem
 from .parser import normalize_link
 from .timecode_engine import analyze_framerate, parse_timestamp_seconds, seconds_to_frames, xml_source_seconds
 from .database import db
-from . import item_times
+from . import footage_info, item_times
 
 AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".aif", ".aiff"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".gif", ".tiff", ".webp"}
@@ -61,6 +61,152 @@ def item_source_frames(item, linked_map: Dict[str, str], exact_fps: float, nomin
     return in_frame, out_frame
 
 
+def cue_footage_summary(item, linked_map: Dict[str, str], exact_fps: float, nominal_base: int,
+                        in_frame: int, out_frame: int, details_cache: Optional[Dict[str, Dict[str, Any]]] = None) -> Dict[str, Any]:
+    """What the AI needs to know about the footage behind one A-roll cue, and whether the cut fits inside it."""
+    path = ""
+    for lk in (item.links or []):
+        cand = linked_map.get(normalize_link(lk)) or linked_map.get(lk)
+        if cand:
+            path = cand
+            break
+    key = os.path.normpath(path) if path else ""
+    if details_cache is not None and key in details_cache:
+        d = details_cache[key]
+    else:
+        d = footage_info.footage_details(path)
+        if details_cache is not None:
+            details_cache[key] = d
+    issues = list(d["issues"])
+    real = footage_info.duration_in_frames(d, exact_fps)
+    fit = footage_info.fit_cut(in_frame, out_frame, real)
+    if fit:
+        issues.append(footage_info.describe_fit(fit, nominal_base))
+    return {
+        "file_path": path,
+        "file_name": d["name"] or "UNLINKED",
+        "linked": bool(path),
+        "readable": bool(d["probed"]),
+        "duration_seconds": round(d["duration_seconds"], 3),
+        "fps": d["fps"],
+        "resolution": f'{d["width"]}x{d["height"]}' if d["width"] else "",
+        "has_video": d["has_video"],
+        "has_audio": d["has_audio"],
+        "is_vfr": d["is_vfr"],
+        "start_offset_sec": d["start_offset_sec"],
+        "cut_fits": fit is None and bool(path) and bool(d["probed"]),
+        "issues": issues,
+    }
+
+
+def footage_report(doc_state: DocumentState, linked_footage: Optional[Dict[str, str]] = None,
+                   fps: Optional[float] = None) -> Dict[str, Any]:
+    """The footage behind every A-roll cue, read from the files themselves (the `get_footage_details` MCP tool).
+    The AI reads this BEFORE it locks anything or exports: real lengths, formats, and every cue that doesn't fit."""
+    fps = default_sequence_fps() if fps is None else fps
+    exact_fps, nominal_base, _, _ = analyze_framerate(fps)
+    conform_on = item_times.conform_is_on()
+    linked_map = linked_footage or {}
+    cache: Dict[str, Dict[str, Any]] = {}
+    clips: List[Dict[str, Any]] = []
+    problems: List[Dict[str, Any]] = []
+    for item in doc_state.items:
+        if getattr(item, "is_single", False) or not item.end_timecode:
+            continue
+        in_f, out_f = item_source_frames(item, linked_map, exact_fps, nominal_base, conform_on)
+        info = cue_footage_summary(item, linked_map, exact_fps, nominal_base, in_f, out_f, cache)
+        rate = footage_info._exact_rate(exact_fps)
+        clip = {"row_index": item.row_index, "item_id": item.id, "in_frame": in_f, "out_frame": out_f,
+                "cut_in_sec": round(in_f / rate, 3), "cut_out_sec": round(out_f / rate, 3), **info}
+        clips.append(clip)
+        for issue in info["issues"]:
+            problems.append({"row_index": item.row_index, "file": info["file_name"], "issue": issue})
+    return {
+        "sequence": footage_info.sequence_settings(fps),
+        "auto_conform_smpte": conform_on,
+        "clip_count": len(clips),
+        "linked_count": sum(1 for c in clips if c["linked"]),
+        "problem_count": len(problems),
+        "problems": problems,
+        "clips": clips,
+        "note": (
+            "Read this before locking cards or exporting. cut_in_sec/cut_out_sec are where Rainy will cut inside each "
+            "file (in_frame/out_frame at the sequence rate); duration_seconds is the file's real length. A clip whose "
+            "cut_fits is false must be fixed or reported to the editor, never exported silently."
+        ),
+    }
+
+
+def default_sequence_fps() -> float:
+    """The sequence frame rate when nobody asked for one: 30 fps, unless the editor chose another in Preferences."""
+    try:
+        fps = float(db.get_setting("timeline_framerate", str(footage_info.SEQUENCE_FPS)))
+        return fps if fps > 0 else footage_info.SEQUENCE_FPS
+    except (TypeError, ValueError):
+        return footage_info.SEQUENCE_FPS
+
+
+def _fit_to_footage(report: Optional[Dict[str, Any]], row_index, f_info: Optional[Dict[str, Any]],
+                    in_frame: int, out_frame: int, nominal_base: int) -> int:
+    """Trims `out_frame` to the end of the real footage and records a warning in report["footage_warnings"].
+    Returns the (possibly trimmed) out frame. Unknown length: nothing to check, nothing changed."""
+    if not f_info:
+        return out_frame
+    fit = footage_info.fit_cut(in_frame, out_frame, int(f_info.get("real_frames") or 0))
+    if fit is None:
+        return out_frame
+    if report is not None:
+        report.setdefault("footage_warnings", []).append({
+            "row_index": row_index,
+            "file": f_info.get("name", ""),
+            "issue": footage_info.describe_fit(fit, nominal_base),
+        })
+    return fit["out_frame"]
+
+
+def _sequence_head(seq: ET.Element, name: str, nominal_base: int, ntsc_str: str):
+    """Writes the sequence's name, frame rate, start timecode, frame size, pixel aspect, field order and audio format.
+    Returns the <video> and <audio> elements so the caller can add its tracks.
+
+    This is Premiere's 'Sequence Settings' dialog in XML: 1920x1080, square pixels, no fields (progressive), 48 kHz
+    stereo, and non-drop timecode (drop frame only for NTSC 29.97/59.94). Leaving any of it out makes Premiere guess.
+    """
+    ET.SubElement(seq, "name").text = name
+    rate_el = ET.SubElement(seq, "rate")
+    ET.SubElement(rate_el, "timebase").text = str(nominal_base)
+    ET.SubElement(rate_el, "ntsc").text = ntsc_str
+
+    tc = ET.SubElement(seq, "timecode")
+    tc_rate = ET.SubElement(tc, "rate")
+    ET.SubElement(tc_rate, "timebase").text = str(nominal_base)
+    ET.SubElement(tc_rate, "ntsc").text = ntsc_str
+    ET.SubElement(tc, "string").text = "00:00:00:00"
+    ET.SubElement(tc, "frame").text = "0"
+    ET.SubElement(tc, "displayformat").text = "DF" if (ntsc_str == "TRUE" and nominal_base in (30, 60)) else "NDF"
+
+    media = ET.SubElement(seq, "media")
+    video = ET.SubElement(media, "video")
+    v_format = ET.SubElement(video, "format")
+    sc = ET.SubElement(v_format, "samplecharacteristics")
+    v_rate = ET.SubElement(sc, "rate")
+    ET.SubElement(v_rate, "timebase").text = str(nominal_base)
+    ET.SubElement(v_rate, "ntsc").text = ntsc_str
+    ET.SubElement(sc, "width").text = str(footage_info.SEQUENCE_WIDTH)
+    ET.SubElement(sc, "height").text = str(footage_info.SEQUENCE_HEIGHT)
+    ET.SubElement(sc, "anamorphic").text = "FALSE"
+    ET.SubElement(sc, "pixelaspectratio").text = "square"
+    ET.SubElement(sc, "fielddominance").text = "none"
+    ET.SubElement(sc, "colordepth").text = "24"
+
+    audio = ET.SubElement(media, "audio")
+    ET.SubElement(audio, "numOutputChannels").text = "2"
+    a_format = ET.SubElement(audio, "format")
+    a_sc = ET.SubElement(a_format, "samplecharacteristics")
+    ET.SubElement(a_sc, "depth").text = "16"
+    ET.SubElement(a_sc, "samplerate").text = str(footage_info.SEQUENCE_AUDIO_RATE)
+    return video, audio
+
+
 def _format_file_url(local_path: str) -> str:
     clean_p = os.path.abspath(local_path).replace("\\", "/")
     if not clean_p.startswith("/"):
@@ -72,9 +218,10 @@ def _format_file_url(local_path: str) -> str:
 def generate_fcp_xml(
     doc_state: DocumentState,
     footage_folder: str = "",
-    fps: float = 23.976,
+    fps: float = footage_info.SEQUENCE_FPS,
     linked_footage: Optional[Dict[str, str]] = None,
     include_clip_markers: bool = False,
+    report: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Generates Final Cut Pro 7 XML (xmeml v4) compatible with Adobe Premiere Pro import.
     
@@ -90,38 +237,10 @@ def generate_fcp_xml(
     is_ntsc = abs(exact_fps - 23.976) < 0.01 or abs(exact_fps - 29.97) < 0.01 or abs(exact_fps - 59.94) < 0.01
     ntsc_str = "TRUE" if is_ntsc else "FALSE"
 
-    # Sequence Metadata
-    name_el = ET.SubElement(seq, "name")
-    name_el.text = doc_state.name or "Rainy Timeline"
-    
-    rate_el = ET.SubElement(seq, "rate")
-    timebase_el = ET.SubElement(rate_el, "timebase")
-    timebase_el.text = str(nominal_base)
-    ntsc_el = ET.SubElement(rate_el, "ntsc")
-    ntsc_el.text = ntsc_str
-    
-    # Media: Video Track V1
-    media = ET.SubElement(seq, "media")
-    video = ET.SubElement(media, "video")
-    
-    format_el = ET.SubElement(video, "format")
-    sample_char = ET.SubElement(format_el, "samplecharacteristics")
-    v_rate_sc = ET.SubElement(sample_char, "rate")
-    ET.SubElement(v_rate_sc, "timebase").text = str(nominal_base)
-    ET.SubElement(v_rate_sc, "ntsc").text = ntsc_str
-    w_el = ET.SubElement(sample_char, "width")
-    w_el.text = "1920"
-    h_el = ET.SubElement(sample_char, "height")
-    h_el.text = "1080"
-    
+    # Sequence settings: always spelled out in full (frame size, square pixels, progressive, timecode, audio) so
+    # Premiere never falls back to its own guesses when the XML is imported.
+    video, audio = _sequence_head(seq, doc_state.name or "Rainy Timeline", nominal_base, ntsc_str)
     v_track = ET.SubElement(video, "track")
-
-    # Media: Audio Track A1
-    audio = ET.SubElement(media, "audio")
-    a_format = ET.SubElement(audio, "format")
-    a_sc = ET.SubElement(a_format, "samplecharacteristics")
-    ET.SubElement(a_sc, "depth").text = "16"
-    ET.SubElement(a_sc, "samplerate").text = "48000"
     a_track = ET.SubElement(audio, "track")
 
     AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".aif", ".aiff"}
@@ -152,22 +271,26 @@ def generate_fcp_xml(
             ext = os.path.splitext(matched)[1].lower()
             is_pure_audio = ext in AUDIO_EXTS
             
-            from .media_probe import probe_media_file
-            probe_info = probe_media_file(matched)
-            has_v = bool(probe_info.has_video) if probe_info else (not is_pure_audio)
-            has_a = bool(probe_info.has_audio) if probe_info else is_pure_audio
-            v_width = probe_info.width if (probe_info and probe_info.width) else 1920
-            v_height = probe_info.height if (probe_info and probe_info.height) else 1080
-            a_channels = probe_info.audio_channels if (probe_info and probe_info.audio_channels) else 2
-            a_sr = probe_info.sample_rate if (probe_info and probe_info.sample_rate) else 48000
-            
-            needed_dur = max(e_frame + nominal_base * 10, nominal_base * 10)
+            details = footage_info.footage_details(matched)
+            probed = bool(details["probed"])
+            has_v = bool(details["has_video"]) if probed else (not is_pure_audio)
+            has_a = bool(details["has_audio"]) if probed else is_pure_audio
+            v_width = details["width"] or footage_info.SEQUENCE_WIDTH
+            v_height = details["height"] or footage_info.SEQUENCE_HEIGHT
+            a_channels = details["audio_channels"] or 2
+            a_sr = details["sample_rate"] or footage_info.SEQUENCE_AUDIO_RATE
+
+            # The file's REAL length, so Premiere's source monitor spans the whole file. Only a file that can't be
+            # read falls back to "just past the last cut" (there is nothing better to say about it).
+            real_frames = footage_info.duration_in_frames(details, exact_fps)
+            needed_dur = max(e_frame, 1)
             if norm_p not in files_meta:
                 files_meta[norm_p] = {
                     "id": f"file-{file_id_counter}",
                     "name": os.path.basename(matched),
                     "pathurl": _format_file_url(matched),
-                    "duration": needed_dur,
+                    "duration": real_frames or needed_dur,
+                    "real_frames": real_frames,
                     "is_pure_audio": is_pure_audio,
                     "has_video": has_v,
                     "has_audio": has_a,
@@ -177,9 +300,8 @@ def generate_fcp_xml(
                     "sample_rate": a_sr,
                 }
                 file_id_counter += 1
-            else:
-                if needed_dur > files_meta[norm_p]["duration"]:
-                    files_meta[norm_p]["duration"] = needed_dur
+            elif not real_frames and needed_dur > files_meta[norm_p]["duration"]:
+                files_meta[norm_p]["duration"] = needed_dur
 
     seen_file_ids = set()
 
@@ -216,17 +338,6 @@ def generate_fcp_xml(
 
         clip_counter += 1
         start_frame, end_frame = item_source_frames(item, linked_map, exact_fps, nominal_base, conform_on)
-        
-        # Guard against zero duration: out must strictly exceed in
-        if end_frame <= start_frame:
-            duration_frames = nominal_base * 2
-            end_frame = start_frame + duration_frames
-        else:
-            duration_frames = end_frame - start_frame
-        
-        clip_start = curr_track_frame
-        clip_end = curr_track_frame + duration_frames
-        curr_track_frame = clip_end
 
         local_matched = None
         for lk in (item.links or []):
@@ -238,6 +349,20 @@ def generate_fcp_xml(
 
         f_info = files_meta.get(os.path.normpath(local_matched)) if local_matched else None
         is_pure_audio = f_info["is_pure_audio"] if f_info else False
+
+        # A cut can't run past the end of the real file: trim it to the last real frame and say so
+        end_frame = _fit_to_footage(report, item.row_index, f_info, start_frame, end_frame, nominal_base)
+
+        # Guard against zero duration: out must strictly exceed in
+        if end_frame <= start_frame:
+            duration_frames = nominal_base * 2
+            end_frame = start_frame + duration_frames
+        else:
+            duration_frames = end_frame - start_frame
+
+        clip_start = curr_track_frame
+        clip_end = curr_track_frame + duration_frames
+        curr_track_frame = clip_end
 
         clip_id = f"clipitem-{clip_counter}"
         clip_name = f"[{'DONE' if item.is_checked else 'AROL'}] {item.text[:30]}".strip()
@@ -337,14 +462,11 @@ def export_fcp_xml_file(
     linked_footage: Optional[Dict[str, str]] = None,
     fps: Optional[float] = None,
     include_clip_markers: bool = False,
+    report: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Exports DocumentState to Premiere Pro FCP XML file with local footage links."""
     if fps is None:
-        fps_str = db.get_setting("timeline_framerate", "23.976")
-        try:
-            fps = float(fps_str)
-        except Exception:
-            fps = 23.976
+        fps = default_sequence_fps()
 
     xml_content = generate_fcp_xml(
         doc_state,
@@ -352,6 +474,7 @@ def export_fcp_xml_file(
         fps=fps,
         linked_footage=linked_footage,
         include_clip_markers=include_clip_markers,
+        report=report,
     )
     with open(file_path, "w", encoding="utf-8") as f:
         f.write(xml_content)
@@ -359,7 +482,7 @@ def export_fcp_xml_file(
 
 def build_default_assembly_segments_from_locks(
     doc_state: DocumentState,
-    fps: float = 23.976,
+    fps: float = footage_info.SEQUENCE_FPS,
     linked_footage: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, Any]]:
     """
@@ -495,7 +618,7 @@ def generate_assembled_fcp_xml(
     vo_file_path: str = "",
     assembly_segments: Optional[List[Dict[str, Any]]] = None,
     linked_footage: Optional[Dict[str, str]] = None,
-    fps: float = 23.976,
+    fps: float = footage_info.SEQUENCE_FPS,
     include_clip_markers: bool = False,
     report: Optional[Dict[str, Any]] = None,
 ) -> str:
@@ -571,29 +694,11 @@ def generate_assembled_fcp_xml(
     xmeml = ET.Element("xmeml", version="4")
     seq = ET.SubElement(xmeml, "sequence")
 
-    name_el = ET.SubElement(seq, "name")
-    name_el.text = f"{doc_state.name or 'Rainy'} — Pre-Cut Assembly"
-
-    rate_el = ET.SubElement(seq, "rate")
-    ET.SubElement(rate_el, "timebase").text = str(nominal_base)
-    ET.SubElement(rate_el, "ntsc").text = ntsc_str
-
-    media = ET.SubElement(seq, "media")
-
+    # Sequence settings: always spelled out in full (see _sequence_head)
+    video, audio = _sequence_head(seq, f"{doc_state.name or 'Rainy'} — Pre-Cut Assembly", nominal_base, ntsc_str)
     # Video Section (Track V1 = A-Roll Video)
-    video = ET.SubElement(media, "video")
-    v_format = ET.SubElement(video, "format")
-    v_sc = ET.SubElement(v_format, "samplecharacteristics")
-    ET.SubElement(v_sc, "width").text = "1920"
-    ET.SubElement(v_sc, "height").text = "1080"
     v1_track = ET.SubElement(video, "track")
-
     # Audio Section (Track A1 = Voiceover, Track A2 = A-Roll Native Audio)
-    audio = ET.SubElement(media, "audio")
-    a_format = ET.SubElement(audio, "format")
-    a_sc = ET.SubElement(a_format, "samplecharacteristics")
-    ET.SubElement(a_sc, "depth").text = "16"
-    ET.SubElement(a_sc, "samplerate").text = "48000"
     a1_vo_track = ET.SubElement(audio, "track")
     a2_aroll_track = ET.SubElement(audio, "track")
 
@@ -607,24 +712,23 @@ def generate_assembled_fcp_xml(
         ext = os.path.splitext(norm_p)[1].lower()
         is_pure_audio = ext in AUDIO_EXTS
         is_image = ext in IMAGE_EXTS
-        from .media_probe import probe_media_file
-        probe_info = probe_media_file(norm_p) if os.path.isfile(norm_p) else None
-        if probe_info:
-            has_v = bool(probe_info.has_video)
-            has_a = bool(probe_info.has_audio)
+        details = footage_info.footage_details(norm_p)
+        if details["probed"]:
+            has_v = bool(details["has_video"])
+            has_a = bool(details["has_audio"])
             if not has_v and not has_a:
                 has_v = not is_pure_audio
                 has_a = is_pure_audio or (not is_image)
-            w = probe_info.width or 1920
-            h = probe_info.height or 1080
-            sr = probe_info.sample_rate or 48000
-            ch = probe_info.audio_channels or 2
-            dur_f = int(round(probe_info.duration_seconds * exact_fps)) if probe_info.duration_seconds > 0 else 0
+            w = details["width"] or footage_info.SEQUENCE_WIDTH
+            h = details["height"] or footage_info.SEQUENCE_HEIGHT
+            sr = details["sample_rate"] or footage_info.SEQUENCE_AUDIO_RATE
+            ch = details["audio_channels"] or 2
+            dur_f = footage_info.duration_in_frames(details, exact_fps)     # the file's real length, rounded down
         else:
             has_v = not is_pure_audio
             has_a = is_pure_audio or (not is_image)
-            w, h = 1920, 1080
-            sr, ch = 48000, 2
+            w, h = footage_info.SEQUENCE_WIDTH, footage_info.SEQUENCE_HEIGHT
+            sr, ch = footage_info.SEQUENCE_AUDIO_RATE, 2
             dur_f = 0
 
         file_id = f"file-media-{abs(hash(norm_p)) % 1000000}"
@@ -639,6 +743,7 @@ def generate_assembled_fcp_xml(
             "sample_rate": sr,
             "channels": ch,
             "duration_frames": dur_f,
+            "real_frames": dur_f,
         }
         files_meta_cache[norm_p] = meta
         return meta
@@ -653,8 +758,8 @@ def generate_assembled_fcp_xml(
             f_rate = ET.SubElement(f_el, "rate")
             ET.SubElement(f_rate, "timebase").text = str(nominal_base)
             ET.SubElement(f_rate, "ntsc").text = ntsc_str
-            dur_val = f_info.get("duration_frames") or needed_dur
-            ET.SubElement(f_el, "duration").text = str(max(dur_val, needed_dur))
+            # the real length when known; only an unreadable file falls back to "just past the last cut"
+            ET.SubElement(f_el, "duration").text = str(f_info.get("duration_frames") or needed_dur)
             m_el = ET.SubElement(f_el, "media")
             if f_info.get("has_video", True):
                 vm = ET.SubElement(m_el, "video")
@@ -711,7 +816,7 @@ def generate_assembled_fcp_xml(
                 vo_info = _get_assembled_file_info(clip_vo)
                 vo_info["has_video"] = False
                 vo_info["has_audio"] = True
-                _attach_assembled_file(a1_item, vo_info, out_frame + nominal_base * 10)
+                _attach_assembled_file(a1_item, vo_info, out_frame)
 
             if seg.get("has_adlib") or seg.get("adlib_note"):
                 marker = ET.SubElement(a1_item, "marker")
@@ -733,6 +838,22 @@ def generate_assembled_fcp_xml(
                 in_frame = parse_timecode_to_frames(seg.get("smpte_in", "00:00:00:00"), exact_fps)
                 out_frame = parse_timecode_to_frames(seg.get("smpte_out", "00:00:02:00"), exact_fps)
 
+            local_matched = seg.get("matched_footage_path", "")
+            if not local_matched and item_obj:
+                for lk in (item_obj.links or []):
+                    norm_lk = normalize_link(lk)
+                    cand = linked_map.get(norm_lk) or linked_map.get(lk)
+                    if cand:
+                        local_matched = cand
+                        break
+
+            f_info = _get_assembled_file_info(local_matched) if local_matched else None
+
+            # A cut can't run past the end of the real file: trim it to the last real frame and say so
+            if f_info is not None:
+                out_frame = _fit_to_footage(report, item_obj.row_index if item_obj else seg.get("row_index"),
+                                            f_info, in_frame, out_frame, nominal_base)
+
             if out_frame <= in_frame:
                 dur_frames = nominal_base * 2
                 out_frame = in_frame + dur_frames
@@ -743,24 +864,14 @@ def generate_assembled_fcp_xml(
             curr_timeline_frame = tl_end
             aroll_clip_counter += 1
 
-            local_matched = seg.get("matched_footage_path", "")
-            if not local_matched and item_obj:
-                for lk in (item_obj.links or []):
-                    norm_lk = normalize_link(lk)
-                    cand = linked_map.get(norm_lk) or linked_map.get(lk)
-                    if cand:
-                        local_matched = cand
-                        break
-
             clip_title = seg.get("meta") or (item_obj.meta if item_obj else f"CLIP {aroll_clip_counter}")
             clip_text = seg.get("text") or (item_obj.text if item_obj else "")
 
-            f_info = _get_assembled_file_info(local_matched) if local_matched else None
             has_v = f_info["has_video"] if f_info else True
             has_a = f_info["has_audio"] if f_info else False
             if not has_v and not has_a:
                 has_v = True
-            needed_dur = max(out_frame + nominal_base * 10, dur_frames)
+            needed_dur = max(out_frame, dur_frames)
 
             # 1. V1 Track ClipItem (A-Roll Video) - placed ONLY if asset has video
             v1_item = None
@@ -899,11 +1010,7 @@ def export_assembled_fcp_xml_file(
     """Writes the multi-track (V1/A2 A-Roll + A1 Voiceover) FCP7 XML file to disk.
     Pass a dict as `report` to get what the export did with the VO (clips, snapped cuts)."""
     if fps is None:
-        fps_str = db.get_setting("timeline_framerate", "23.976")
-        try:
-            fps = float(fps_str)
-        except Exception:
-            fps = 23.976
+        fps = default_sequence_fps()
 
     xml_content = generate_assembled_fcp_xml(
         doc_state=doc_state,
