@@ -1,0 +1,9 @@
+Rainy now stays responsive at start-up: engine and ffmpeg checks run in the background, so the window no longer freezes for a few seconds after it opens.
+Opening anything (drag and drop, Open, Re-import, recent files, projects) shows the same progress window until your cards are ready, and you can press Cancel while the file is being read.
+The "Est. Total" in the top bar now shows the real length of your voiceover timeline once a VO is imported: every part added up, with silence and dropped takes removed.
+Editing a timestamp on a card now updates the script line to match, and one Auto-conform switch controls every time you see. What you type or trim by hand is never changed.
+Re-importing a script now starts clean instead of carrying old state over.
+The exported Premiere XML always uses a 30 fps, 1920x1080 sequence and the real length of each footage file, and tells you about cuts that run past the end of a file.
+A-roll lands on the right line more often: Rainy finds the pauses inside a voiceover line from the audio itself, so a cut meant for the middle of a line no longer jumps to a neighbouring line.
+AI assistants (MCP) can now time a still photo over the voiceover on a second video track (V2) and leave markers for you when they are unsure, or when a photo is not linked. Premiere shows these as sequence markers and V2 clips.
+The AI guides are now read on demand, so assistants connect faster and follow the rules more closely.
