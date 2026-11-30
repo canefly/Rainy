@@ -139,6 +139,7 @@ class TitleBarMenuWidget(QWidget):
     # Export actions
     export_xml_requested = Signal()
     export_timestamps_requested = Signal()
+    export_script_requested = Signal()
 
     # Help actions
     guide_requested = Signal()
@@ -259,6 +260,11 @@ class TitleBarMenuWidget(QWidget):
         ts_act.setEnabled(self._has_document)
         ts_act.triggered.connect(self.export_timestamps_requested.emit)
         menu.addAction(ts_act)
+
+        script_act = Action(FluentIcon.EDIT, "Export Script (.docx / .md / .txt)...", self)
+        script_act.setEnabled(self._has_document)
+        script_act.triggered.connect(self.export_script_requested.emit)
+        menu.addAction(script_act)
 
         pos = self.export_btn.mapToGlobal(QPoint(0, self.export_btn.height() + 2))
         menu.exec(pos, ani=False)

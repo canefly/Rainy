@@ -35,6 +35,15 @@ The build history and reasoning live in [script-sync-and-timestamps-plan.md](scr
 - Write-back fails **silently** when the timestamp can't be found in its script line. Fixed in this pass: a trailing extra span (a lone non-breaking space, added by Word) used to cause it. If a card ever changes but its script line does not, that is the first thing to check.
 - Not yet verified in Premiere: the XML offset (see the plan doc's verification list).
 
+## Script export (built)
+
+Export → **Export Script (.docx / .md / .txt)** writes a fresh file of the script as it reads now, with your refined
+timestamps. It is not a re-save of the original .docx, and has no checked/pending status or card data. Before writing,
+each card's current time is re-applied to a throw-away copy of the script lines (`script_export.synced_blocks`), so a
+missed write-back can't leak an old time. The project is never changed. Not carried over: embedded photos, hidden
+links, page layout and colors. Code: `src/core/script_export.py`, menu in `titlebar.py` / `window.py`, tests in
+`tests/test_script_export.py`.
+
 ## Where it lives in the code
 
 - `script_sync.write_times_into_blocks` (card to script, takes `shown_in` / `shown_out`), `script_sync.plan_script_sync` (script to card).

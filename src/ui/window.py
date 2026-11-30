@@ -147,6 +147,7 @@ class MainWindow(FluentWindow):
 
         self.title_menu.export_xml_requested.connect(self._on_menu_export_xml)
         self.title_menu.export_timestamps_requested.connect(self._on_menu_export_timestamps)
+        self.title_menu.export_script_requested.connect(self._on_menu_export_script)
 
         self.title_menu.shortcuts_requested.connect(self._on_menu_shortcuts)
         self.title_menu.settings_requested.connect(self.open_settings)
@@ -1488,6 +1489,42 @@ class MainWindow(FluentWindow):
                 parent=self,
                 position=InfoBarPosition.TOP_RIGHT,
                 duration=3500
+            )
+
+    def _on_menu_export_script(self):
+        """Saves the script, with the editor's refined timestamps, as a fresh .docx / .md / .txt (script_export.py)."""
+        if not self.current_doc:
+            return
+        from ..core.script_export import export_script
+        doc_base = os.path.splitext(self.current_doc.name or "Script")[0]
+        save_path, chosen = QFileDialog.getSaveFileName(
+            self,
+            "Export Script",
+            f"{doc_base}_script.docx",
+            "Word Document (*.docx);;Markdown (*.md);;Plain Text (*.txt)"
+        )
+        if not save_path:
+            return
+        ext = os.path.splitext(save_path)[1].lower()
+        if ext not in (".docx", ".md", ".txt"):      # no extension typed: take it from the filter picked
+            ext = ".md" if "*.md" in chosen else ".txt" if "*.txt" in chosen else ".docx"
+            save_path += ext
+        try:
+            export_script(self.current_doc, save_path, getattr(self.workspace_view, "linked_footage", {}))
+            InfoBar.success(
+                title="Script Exported",
+                content=f"Saved {os.path.basename(save_path)}",
+                parent=self,
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=3500
+            )
+        except Exception as e:
+            InfoBar.error(
+                title="Export Failed",
+                content=str(e),
+                parent=self,
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=4000
             )
 
     def _on_menu_shortcuts(self):
