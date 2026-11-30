@@ -26,6 +26,8 @@ from ...core.parser import normalize_link
 class WorkspaceView(QWidget):
     """The Dual Split-Pane Workspace (Source Script + A-Roll Timeline + Outline + Dockable Drawers)."""
     stats_updated = Signal(int, int, float)  # (total_aroll, checked_aroll, est_total_seconds)
+    est_total_source_changed = Signal(bool)  # True when "Est. Total" is the real (trimmed) VO length
+    vo_length_ready = Signal(object)         # ((transcript key), seconds or None) from the background measure
     notes_count_changed = Signal(int)
     links_count_changed = Signal(int)
     footage_count_changed = Signal(int)
@@ -224,6 +226,8 @@ class WorkspaceView(QWidget):
                 doc.vo_transcript_path = proj_data.vo_transcript_path
             if getattr(proj_data, "vo_segments", None):
                 doc.vo_segments = list(proj_data.vo_segments)
+            if getattr(proj_data, "vo_cues", None):
+                doc.vo_cues = [dict(c) for c in proj_data.vo_cues]
             self._save_auto_project()   # persist the wiped state now, or the old project comes back on next open
         elif proj_data:
             checked_items_set = set(proj_data.checked_items)
@@ -293,6 +297,8 @@ class WorkspaceView(QWidget):
                 doc.vo_block_diffs = dict(proj_data.vo_block_diffs)
             if getattr(proj_data, "timeline_assembly", None):
                 doc.timeline_assembly = list(proj_data.timeline_assembly)
+            if getattr(proj_data, "vo_cues", None):
+                doc.vo_cues = [dict(c) for c in proj_data.vo_cues]
         else:
             self.footage_folder = getattr(self, "footage_folder", "")
             self.linked_footage = getattr(self, "linked_footage", {})
@@ -323,8 +329,9 @@ class WorkspaceView(QWidget):
         self.links_count_changed.emit(len(doc.links))
         self.footage_count_changed.emit(len(getattr(self, "linked_footage", {})))
 
-        # 5. Compute Titlebar Stats
+        # 5. Compute Titlebar Stats (A-roll sum now; the real VO length replaces it once measured)
         self._recompute_stats()
+        self.refresh_vo_length()
 
         # 6. Zero-Network Cold Boot: Only fetch brand-new links missing from SQLite
         if doc.links and "pytest" not in sys.modules:
@@ -405,6 +412,7 @@ class WorkspaceView(QWidget):
             vo_block_diffs=dict(getattr(self.current_doc, "vo_block_diffs", {}) or {}),
             aroll_locks=aroll_locks,
             timeline_assembly=list(getattr(self.current_doc, "timeline_assembly", []) or []),
+            vo_cues=[dict(c) for c in (getattr(self.current_doc, "vo_cues", None) or [])],
             linked_footage=getattr(self, "linked_footage", {}),
             checked_items=checked_item_ids,
             checked_notes=checked_note_ids,
@@ -773,14 +781,13 @@ class WorkspaceView(QWidget):
         """Card times edited while the script editor was open are written into the editor's text now, unless the
         editor retyped that very timestamp (then the script's version is the newer one and wins).
         Returns [(item, previous_raw_timestamp)] so a cancelled save can put things back."""
-        from ...core.script_sync import write_times_into_blocks
         touched = []
         for item_id in list(self._writeback_pending):
             item = next((i for i in self.current_doc.items if i.id == item_id), None)
             if item is None:
                 continue
             before = item.raw_timestamp
-            if write_times_into_blocks(blocks, item):
+            if self._write_blocks_for_item(blocks, item):
                 touched.append((item, before))
         return touched
 
@@ -831,6 +838,15 @@ class WorkspaceView(QWidget):
         note = plan.summary()
         self.copy_feedback_requested.emit(f"Saved ({note})" if note else "Saved")
 
+    def _write_blocks_for_item(self, blocks: list, item) -> bool:
+        """Writes the card's times into the script line exactly as the card shows them (see write_times_into_blocks)."""
+        from ...core import item_times
+        from ...core.script_sync import write_times_into_blocks
+        r = item_times.resolve_item(item, getattr(self, "linked_footage", {}))
+        if not r.conformed:          # nothing to conform: keep the writer's own style (6:37 stays M:SS)
+            return write_times_into_blocks(blocks, item)
+        return write_times_into_blocks(blocks, item, shown_in=r.shown_in, shown_out=r.shown_out or None)
+
     def _write_item_into_script(self, item) -> bool:
         """A card's time was edited: make the script line say the same. While the script editor is open the write is
         held until Save (it can't change text the editor is typing in)."""
@@ -839,8 +855,7 @@ class WorkspaceView(QWidget):
         if self.script_viewer.is_edit_mode:
             self._writeback_pending.add(item.id)
             return True
-        from ...core.script_sync import write_times_into_blocks
-        ok = write_times_into_blocks(self.current_doc.blocks, item)
+        ok = self._write_blocks_for_item(self.current_doc.blocks, item)
         if ok:
             self._script_refresh_timer.start(500)       # one redraw after a burst of trims, not one per trim
         return ok
@@ -935,7 +950,68 @@ class WorkspaceView(QWidget):
         checked_arolls = sum(1 for i in self.current_doc.items if i.is_checked)
         total_duration_sec = sum(i.duration_seconds for i in self.current_doc.items)
 
+        # With a voiceover the timeline is the VO after silence and dropped takes are removed (all parts added up)
+        # PLUS the A-roll clips, which the export ripples into the timeline between VO cuts (they do not play over
+        # the VO). Until the VO has been measured, the A-roll sum alone stays.
+        vo_seconds = self._known_vo_seconds()
+        from_vo = vo_seconds is not None
+        if from_vo:
+            total_duration_sec = vo_seconds + total_duration_sec
+        self.est_total_source_changed.emit(from_vo)
         self.stats_updated.emit(total_arolls, checked_arolls, total_duration_sec)
+
+    # --- Real voiceover length for "Est. Total" ---
+    def _vo_length_key(self):
+        """(transcript path, size, modified time): changes whenever the VO is re-imported or the Review tab saves."""
+        path = getattr(self.current_doc, "vo_transcript_path", "") if self.current_doc else ""
+        if not path:
+            return None
+        try:
+            st = os.stat(path)
+            return (path, st.st_size, st.st_mtime_ns)
+        except OSError:
+            return None
+
+    def _known_vo_seconds(self) -> Optional[float]:
+        key = self._vo_length_key()
+        if key is not None and key == getattr(self, "_vo_len_key", None):
+            return getattr(self, "_vo_len_value", None)
+        return None
+
+    def refresh_vo_length(self):
+        """Measure the trimmed VO length in the background (reading the transcript and applying the Review decisions
+        is not instant for a long VO) and update the top bar when it is known. Cheap when nothing changed."""
+        if not getattr(self, "_vo_len_connected", False):
+            self.vo_length_ready.connect(self._on_vo_length_ready)
+            self._vo_len_connected = True
+        key = self._vo_length_key()
+        if key is None:
+            self._vo_len_key, self._vo_len_value = None, None
+            self._recompute_stats()                    # no VO (or its file is gone): back to the A-roll sum
+            return
+        if key == getattr(self, "_vo_len_key", None):
+            return
+        import threading
+        threading.Thread(target=self._measure_vo_length, args=(key,), daemon=True, name="vo-length").start()
+
+    def _measure_vo_length(self, key):
+        seconds = None
+        try:
+            from ...core.vo_assembly import trimmed_vo_seconds
+            seconds = trimmed_vo_seconds(key[0])
+        except Exception:
+            seconds = None
+        try:
+            self.vo_length_ready.emit((key, seconds))
+        except RuntimeError:
+            pass                                       # the window closed while this ran
+
+    def _on_vo_length_ready(self, payload):
+        key, seconds = payload
+        if key != self._vo_length_key():
+            return                                     # the VO changed again while this was measuring
+        self._vo_len_key, self._vo_len_value = key, seconds
+        self._recompute_stats()
 
     def apply_theme(self, variant=None, dark: bool = True):
         # Refresh timeline cards, script viewer, outline panel, and drawers to inherit new palette colors
@@ -983,6 +1059,7 @@ class WorkspaceView(QWidget):
             self.current_doc.vo_segments = list(vo_segments)
         db.save_document(self.current_doc)
         self._save_auto_project()
+        self.refresh_vo_length()
 
     def handle_mcp_gui_command(self, action: str, params: dict) -> dict:
         """
@@ -1034,6 +1111,7 @@ class WorkspaceView(QWidget):
                 "total_aroll_items": len(self.current_doc.items),
                 "checked_aroll_items": checked_cnt,
                 "vo_locked_aroll_items": locked_cnt,
+                "timeline_cues": len(getattr(self.current_doc, "vo_cues", None) or []),
                 **review_status_payload(load_cut_model(self.current_doc)),
                 "pre_flight_reminder": (
                     "Before running assembly, confirm with the user whether to deliver via "
@@ -1198,6 +1276,7 @@ class WorkspaceView(QWidget):
                 "exported_xml_path": saved_xml,
                 "track_layout": {
                     "V1": "Bound A-Roll Video Clips",
+                    "V2": "Still cues: photos the AI timed over the VO (only when there are some)",
                     "A1": "Voiceover clips (silence deleted)" if report.get("vo_mode") == "vo_clips" else "Voiceover Narration Packs",
                     "A2": "A-Roll Native Audio Clips",
                 },
@@ -1210,6 +1289,31 @@ class WorkspaceView(QWidget):
                 ) if report.get("footage_warnings") else "",
                 "review_note": review_note(report.get("open_review_flags", 0)),
             }
+
+        elif action == "get_vo_words":
+            from ...core import vo_cues
+            from ...core.vo_assembly import load_cut_model
+            from ...core.vo_engine import load_vo_transcript_json
+            model = load_cut_model(self.current_doc)
+            manifest = model.manifest if model is not None else load_vo_transcript_json(
+                getattr(self.current_doc, "vo_transcript_path", "") or "")
+            return vo_cues.words_payload(
+                self.current_doc, manifest, model,
+                start_id=int(params.get("start_id", 0)), end_id=int(params.get("end_id", 999999)),
+                find=str(params.get("find") or ""))
+
+        elif action == "set_timeline_cues":
+            from ...core import vo_cues
+            from ...core.vo_assembly import load_cut_model
+            from ...core.vo_engine import load_vo_transcript_json
+            model = load_cut_model(self.current_doc)
+            manifest = model.manifest if model is not None else load_vo_transcript_json(
+                getattr(self.current_doc, "vo_transcript_path", "") or "")
+            if not manifest:
+                raise RuntimeError("No voiceover transcript is loaded, so there is no VO time to put a cue on.")
+            result = vo_cues.apply_changes(self.current_doc, manifest, model, params)
+            self.schedule_save()
+            return result
 
         raise ValueError(f"Unknown Rainy MCP GUI action: {action}")
 

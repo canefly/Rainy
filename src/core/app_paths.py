@@ -100,6 +100,16 @@ def writable_bin_dir() -> str:
     return bin_dir(create=True)
 
 
+def file_fingerprint(path: str):
+    """(path, size, modified time) of a file, or None. Used to remember what a tool said about itself ("ffmpeg -version")
+    so the app does not start the program again every time a status label is drawn."""
+    try:
+        st = os.stat(path)
+        return (path, st.st_size, st.st_mtime_ns)
+    except OSError:
+        return None
+
+
 def find_binary(name: str):
     """Full path of an engine binary, or None. A source checkout may also use one on PATH; an
     installed build never does, so a stray copy elsewhere on the machine can't be picked up."""

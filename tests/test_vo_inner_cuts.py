@@ -239,7 +239,11 @@ def test_the_ai_can_see_and_lock_a_cut_inside_a_line_over_the_bridge(qapp, tmp_p
                                    "params": {"name": name, "arguments": args}}, pipe_name=pipe)
         return json.loads(resp["result"]["content"][0]["text"])
 
-    assert "get_vo_words" not in {t["name"] for t in MCP_TOOLS}                   # no per-word timestamps for the AI
+    # Per-word times exist for the AI now, but only for timeline cues (stills / markers): a cut is never placed from them.
+    tools = {t["name"]: t for t in MCP_TOOLS}
+    assert "FOR CUES ONLY" in tools["get_vo_words"]["description"]
+    lock_props = tools["simulate_aroll_lock"]["inputSchema"]["properties"]["locks"]["items"]["properties"]
+    assert "at_word" not in lock_props, "A-roll locks take lines / waveform cut ids, never a word"
     segs = call("get_vo_segments", {}, 1)
     line = next(s for s in segs["segments"] if s["id"] == 1)
     assert line["internal_cuts"][0]["id"] == "c1-0" and line["internal_cuts"][0]["source"] == "audio"

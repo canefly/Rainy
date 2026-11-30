@@ -36,6 +36,7 @@ class ProjectData:
     vo_block_diffs: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     aroll_locks: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     timeline_assembly: List[Dict[str, Any]] = field(default_factory=list)
+    vo_cues: List[Dict[str, Any]] = field(default_factory=list)
     checked_items: List[str] = field(default_factory=list)
     checked_notes: List[str] = field(default_factory=list)
     checked_links: List[str] = field(default_factory=list)
@@ -232,6 +233,7 @@ class ProjectData:
             vo_segments=list(self.vo_segments),
             vo_block_diffs=dict(self.vo_block_diffs),
             timeline_assembly=list(self.timeline_assembly),
+            vo_cues=[dict(c) for c in self.vo_cues],
         )
 
 
@@ -359,6 +361,7 @@ class ProjectManager:
                 vo_block_diffs=dict(raw.get("vo_block_diffs", {})),
                 aroll_locks=dict(raw.get("aroll_locks", {})),
                 timeline_assembly=list(raw.get("timeline_assembly", [])),
+                vo_cues=[dict(c) for c in raw.get("vo_cues", []) if isinstance(c, dict)],
                 checked_items=list(raw.get("checked_items", [])),
                 checked_notes=list(raw.get("checked_notes", [])),
                 checked_links=list(raw.get("checked_links", [])),

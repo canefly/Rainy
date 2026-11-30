@@ -627,6 +627,8 @@ def generate_assembled_fcp_xml(
       - V1 (Video Track 1): Bound A-Roll Video Clips at rippled timeline positions.
       - A1 (Audio Track 1): Contiguous Voiceover Narration Packs (sliced around A-Roll cuts across multi-part VO).
       - A2 (Audio Track 2): Native A-Roll Audio Clips aligned beneath V1 A-Roll Video.
+      - V2 (only when timeline cues exist): still photos the AI timed over the VO (core/vo_cues.py). Sequence markers
+        carry the AI's other cues, and any still whose photo is not linked.
     """
     linked_map = linked_footage or {}
     vo_path = vo_file_path or getattr(doc_state, "vo_file_path", "")
@@ -776,6 +778,7 @@ def generate_assembled_fcp_xml(
     curr_timeline_frame = 0
     vo_clip_counter = 0
     aroll_clip_counter = 0
+    vo_spans: List[Dict[str, Any]] = []     # where every VO clip landed, so VO time can be turned into a sequence frame
 
     for seg in segments:
         seg_type = (seg.get("type") or "").upper()
@@ -794,6 +797,12 @@ def generate_assembled_fcp_xml(
             tl_end = curr_timeline_frame + dur_frames
             curr_timeline_frame = tl_end
             vo_clip_counter += 1
+            if seg.get("global_in_sec") is not None:
+                vo_spans.append({
+                    "gi": float(seg["global_in_sec"]), "go": float(seg.get("global_out_sec", seg["global_in_sec"])),
+                    "src_in": float(seg.get("source_in_sec", 0.0)), "in_frame": in_frame,
+                    "tl_start": tl_start, "tl_end": tl_end,
+                })
 
             a1_item = ET.SubElement(a1_vo_track, "clipitem", id=f"vo-clipitem-{vo_clip_counter}")
             part_suffix = f" (Part {seg['part_id']})" if seg.get("part_id") else ""
@@ -966,8 +975,62 @@ def generate_assembled_fcp_xml(
                 ET.SubElement(a_link2, "groupindex").text = "1"
 
     ET.SubElement(seq, "duration").text = str(curr_timeline_frame)
+
+    # Timeline cues the AI left: stills on V2 (A-roll sits on V1), everything else as sequence markers.
+    cue_report: List[Dict[str, Any]] = []
+    cues = [c for c in (getattr(doc_state, "vo_cues", None) or []) if isinstance(c, dict)]
+    if cues:
+        from . import vo_cues as cue_engine
+
+        def _still_file(cue: Dict[str, Any]) -> str:
+            named = str(cue.get("file_path") or "")
+            if named and os.path.isfile(named):
+                return named
+            if named:       # the AI may name the photo by the link the script gives it
+                cand = linked_map.get(normalize_link(named)) or linked_map.get(named)
+                if cand:
+                    return cand
+            row_item = items_by_row.get(cue.get("row_index"))
+            for lk in ((row_item.links if row_item is not None else None) or []):
+                cand = linked_map.get(normalize_link(lk)) or linked_map.get(lk)
+                if cand:
+                    return cand
+            return named
+
+        stills, cue_markers, cue_report = cue_engine.plan_cues(cues, vo_spans, exact_fps, curr_timeline_frame, _still_file)
+        if stills:
+            v2_track = ET.SubElement(video, "track")
+            for n, still in enumerate(stills, 1):
+                dur = max(1, still["end"] - still["start"])
+                f_info = dict(_get_assembled_file_info(still["file"]))
+                f_info.update({"has_video": True, "has_audio": False, "duration_frames": 0})   # a photo has no length
+                v2_item = ET.SubElement(v2_track, "clipitem", id=f"v2-still-{n}")
+                ET.SubElement(v2_item, "name").text = still["name"]
+                ET.SubElement(v2_item, "duration").text = str(dur)
+                s_rate = ET.SubElement(v2_item, "rate")
+                ET.SubElement(s_rate, "timebase").text = str(nominal_base)
+                ET.SubElement(s_rate, "ntsc").text = ntsc_str
+                ET.SubElement(v2_item, "start").text = str(still["start"])
+                ET.SubElement(v2_item, "end").text = str(still["end"])
+                ET.SubElement(v2_item, "in").text = "0"
+                ET.SubElement(v2_item, "out").text = str(dur)
+                _attach_assembled_file(v2_item, f_info, nominal_base * 600)
+                s_src = ET.SubElement(v2_item, "sourcetrack")
+                ET.SubElement(s_src, "mediatype").text = "video"
+                ET.SubElement(s_src, "trackindex").text = "1"
+        for m in cue_markers:
+            seq_marker = ET.SubElement(seq, "marker")
+            ET.SubElement(seq_marker, "name").text = m["name"]
+            ET.SubElement(seq_marker, "comment").text = m["comment"]
+            ET.SubElement(seq_marker, "in").text = str(m["frame"])
+            ET.SubElement(seq_marker, "out").text = "-1"
+
     if report is not None:
         report.update(_assembly_report(segments, cut_model, exact_fps, curr_timeline_frame))
+        if cue_report:
+            from . import vo_cues as cue_engine
+            report["timeline_cues"] = cue_report
+            report["cue_note"] = cue_engine.cue_summary(cue_report)
     xml_str = ET.tostring(xmeml, encoding="utf-8")
     return f'<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE xmeml>\n{xml_str.decode("utf-8")}'
 

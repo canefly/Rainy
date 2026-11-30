@@ -9,7 +9,7 @@ from typing import Optional, List, Dict, Any, Tuple
 from PySide6.QtCore import QObject, Signal, QRunnable
 
 from .database import db
-from .app_paths import find_binary
+from .app_paths import file_fingerprint, find_binary
 from .logger import get_logger
 from .media_inspector import format_duration_display, format_resolution, inspect_mp4_metadata
 from .timecode_engine import analyze_framerate
@@ -18,6 +18,8 @@ logger = get_logger("MediaProbe")
 
 # Windows flag to prevent flashing console windows when running background subprocesses
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+_VERSION_CACHE: Dict[Any, Tuple[bool, str, str]] = {}   # ffprobe exe fingerprint -> its status
 
 
 @dataclass
@@ -88,6 +90,9 @@ def get_ffprobe_status() -> Tuple[bool, str, str]:
     if not path:
         return False, "Not Found (Using Python Header Fallback)", ""
 
+    key = file_fingerprint(path)       # the same exe answers the same way: start it once, not on every label
+    if key is not None and key in _VERSION_CACHE:
+        return _VERSION_CACHE[key]
     try:
         proc = subprocess.run(
             [path, "-version"],
@@ -99,7 +104,10 @@ def get_ffprobe_status() -> Tuple[bool, str, str]:
         )
         first_line = proc.stdout.splitlines()[0] if proc.stdout else "ffprobe"
         version_part = first_line.split("Copyright")[0].strip()
-        return True, version_part, path
+        result = (True, version_part, path)
+        if key is not None:
+            _VERSION_CACHE[key] = result
+        return result
     except Exception as e:
         return True, f"Detected ({os.path.basename(path)})", path
 

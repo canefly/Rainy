@@ -88,6 +88,19 @@ def summarize(action: str, params: Dict[str, Any], ok: bool, result: Any = None,
                 _plural(int(r.get("returned_segments") or len(r.get("segments") or [])), "VO line"),
                 _plural(len(r.get("cut_points") or []), "cut point"),
             ])
+        if action == "get_vo_words":
+            return " · ".join([
+                _plural(int(r.get("returned_words") or 0), "word"),
+                _plural(len(r.get("cues") or []), "cue") + " placed",
+            ])
+        if action == "set_timeline_cues":
+            added, removed = r.get("added") or [], r.get("removed") or []
+            bits = [f"Added {_plural(len(added), 'cue')}"]
+            if removed:
+                bits.append(f"removed {len(removed)}")
+            if r.get("rejected"):
+                bits.append(f"{len(r['rejected'])} rejected")
+            return " · ".join(bits) + f" · {r.get('total_cues', '?')} total"
         if action == "apply_script_vo_highlight":
             return f"Highlighted {_plural(int(r.get('updated_blocks') or len(p.get('diffs') or [])), 'paragraph')}"
         if action == "simulate_aroll_lock":

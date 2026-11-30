@@ -112,6 +112,7 @@ class DocumentState:
     vo_segments: List[Dict[str, Any]] = field(default_factory=list)
     vo_block_diffs: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     timeline_assembly: List[Dict[str, Any]] = field(default_factory=list)
+    vo_cues: List[Dict[str, Any]] = field(default_factory=list)      # stills / markers the AI left (core/vo_cues.py)
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     is_deleted: bool = False

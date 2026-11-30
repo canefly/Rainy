@@ -433,6 +433,7 @@ class Database:
             vo_segments=data.get("vo_segments", []),
             vo_block_diffs=data.get("vo_block_diffs", {}),
             timeline_assembly=data.get("timeline_assembly", []),
+            vo_cues=data.get("vo_cues", []),
             created_at=data.get("created_at", time.time()),
             updated_at=data.get("updated_at", time.time()),
             is_deleted=bool(data.get("is_deleted", False))

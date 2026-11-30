@@ -3,7 +3,7 @@ import sys
 from typing import Optional
 from ctypes.wintypes import MSG
 import win32con
-from PySide6.QtCore import Qt, QThreadPool, QTimer
+from PySide6.QtCore import Qt, QEventLoop, QThreadPool, QTimer
 from PySide6.QtGui import QIcon, QColor, QPainter, QImage, QBrush, QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QStackedWidget, QApplication, QFileDialog, QInputDialog,
@@ -24,7 +24,7 @@ from .views.workspace_view import WorkspaceView
 from .views.gate_view import GateView
 from .views.update_required_view import UpdateRequiredView
 from ..core.models import DocumentState
-from ..core.parser import DocxParseWorker
+from ..core.parser import DocxParseWorker, ProjectLoadWorker
 from ..core.license_core import license_gate_disabled
 from ..core.database import db
 
@@ -43,6 +43,7 @@ class MainWindow(FluentWindow):
         # One script parse at a time (see load_docx_file); Re-import sets the reset flags below
         self._parsing = False
         self._parse_dialog = None
+        self._parse_worker = None       # the background reader the Cancel button stops
         self._parse_reset = False
         self._reset_old_signature = ""
 
@@ -228,6 +229,7 @@ class MainWindow(FluentWindow):
 
         self.workspace_view = WorkspaceView(self.stack)
         self.workspace_view.stats_updated.connect(self.title_stats.update_stats)
+        self.workspace_view.est_total_source_changed.connect(self.title_stats.set_est_total_source)
         self.workspace_view.copy_feedback_requested.connect(self.title_stats.trigger_copied)
         self.workspace_view.notes_count_changed.connect(self.sidebar.set_notes_count)
         self.workspace_view.links_count_changed.connect(self.sidebar.set_links_count)
@@ -345,8 +347,7 @@ class MainWindow(FluentWindow):
     def _idle_prewarm_services(self):
         """Pre-warms independent background services and windows during main thread idle."""
         import threading
-        from ..core.ffmpeg_encoder import detect_available_encoders
-        threading.Thread(target=detect_available_encoders, daemon=True).start()
+        threading.Thread(target=self._warm_media_tool_checks, daemon=True, name="media-tool-warmup").start()
 
         try:
             if not hasattr(self, 'pref_window') or self.pref_window is None:
@@ -357,6 +358,18 @@ class MainWindow(FluentWindow):
                 self.pref_window.mcp_bridge_toggled.connect(self.set_mcp_bridge_enabled)
         except Exception as e:
             logger.warning(f"Could not pre-warm preferences dialog: {e}")
+
+    @staticmethod
+    def _warm_media_tool_checks():
+        """Runs on a worker thread: asks ffmpeg / ffprobe for their versions and the hardware encoder list once, so
+        every status label drawn later is answered from memory instead of starting a program on the main thread."""
+        from ..core.ffmpeg_encoder import detect_available_encoders, get_ffmpeg_status
+        from ..core.media_probe import get_ffprobe_status
+        for check in (get_ffmpeg_status, get_ffprobe_status, detect_available_encoders):
+            try:
+                check()
+            except Exception as e:
+                logger.warning(f"Startup check {check.__name__} failed: {e}")
 
     def _init_noise_brush(self):
         try:
@@ -834,8 +847,9 @@ class MainWindow(FluentWindow):
         self._begin_parse_ui()
         worker = DocxParseWorker(file_path, fresh=reset)
         worker.signals.progress.connect(self._on_parse_progress)
-        worker.signals.finished.connect(self._on_parse_finished)
+        worker.signals.finished.connect(self._on_parse_worker_done)
         worker.signals.error.connect(self._on_parse_error)
+        self._parse_worker = worker
         self.thread_pool.start(worker)
         return True
 
@@ -848,15 +862,54 @@ class MainWindow(FluentWindow):
             duration=2500
         )
 
-    def _begin_parse_ui(self):
-        """Modal progress window: the app can't be used until the parse is done, so say so plainly."""
+    def _begin_parse_ui(self, title: str = "Reading script"):
+        """Modal progress window: the app can't be used until the work is done, so say so plainly. It has a Cancel
+        button for the "oops, not this one" moment (it works while the file is being read)."""
         self._parsing = True
         try:
             from .components.parse_progress import ParseProgressDialog
-            self._parse_dialog = ParseProgressDialog(self)
+            self._parse_dialog = ParseProgressDialog(self, title)
+            self._parse_dialog.cancel_requested.connect(self._cancel_parse)
             self._parse_dialog.show()
         except Exception:
             self._parse_dialog = None
+
+    def _cancel_parse(self):
+        """Cancel pressed: stop reading, forget the result, leave whatever was open exactly as it was."""
+        worker, self._parse_worker = self._parse_worker, None
+        if worker is not None:
+            worker.cancel()
+            for sig in (getattr(worker.signals, "progress", None), worker.signals.finished, worker.signals.error):
+                try:
+                    if sig is not None:
+                        sig.disconnect()
+                except (RuntimeError, TypeError):
+                    pass
+        self._parse_reset = False
+        self._reset_old_signature = ""
+        self._end_parse_ui()
+        InfoBar.info(
+            title="Cancelled",
+            content="Nothing was opened or changed.",
+            parent=self,
+            position=InfoBarPosition.TOP_RIGHT,
+            duration=2500
+        )
+
+    def _enter_build_phase(self, message: str):
+        """The file is read; what is left builds the cards on screen and cannot be stopped half way. Say so, and keep
+        the window up (it used to close here, which is when the freeze with nothing on screen happened)."""
+        dlg = self._parse_dialog
+        if dlg is not None:
+            try:
+                dlg.bar.setValue(100)
+                dlg.msg_lbl.setText(message)
+                dlg.set_cancellable(False, "This last step can't be cancelled. The window may pause for a moment.")
+            except Exception:
+                pass
+        # Paint the new text now: the heavy part below runs on this same thread and nothing is drawn while it runs.
+        # Clicks are left out, so nothing can be pressed in the middle of the switch.
+        QApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
 
     def _end_parse_ui(self):
         self._parsing = False
@@ -875,8 +928,28 @@ class MainWindow(FluentWindow):
             except Exception:
                 pass
 
+    def _on_parse_worker_done(self, doc_state: DocumentState):
+        """The background read finished. Show the "building" step, let it paint, then do the heavy part."""
+        self._parse_worker = None
+        self._enter_build_phase("Building your cards...")
+        self._finish_parse(doc_state)
+
+    def _finish_parse(self, doc_state: DocumentState):
+        try:
+            self._on_parse_finished(doc_state)
+        except Exception as e:
+            logger.error(f"Opening the parsed script failed: {e}", exc_info=True)
+            InfoBar.error(
+                title="Could not open the script",
+                content=str(e)[:200],
+                parent=self,
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=5000
+            )
+        finally:
+            self._end_parse_ui()
+
     def _on_parse_finished(self, doc_state: DocumentState):
-        self._end_parse_ui()
         reset, self._parse_reset = self._parse_reset, False
         old_sig, self._reset_old_signature = self._reset_old_signature, ""
         self.current_doc = doc_state
@@ -901,6 +974,7 @@ class MainWindow(FluentWindow):
         self.open_workspace()
 
     def _on_parse_error(self, err_msg: str):
+        self._parse_worker = None
         self._end_parse_ui()
         self._parse_reset = False
         self._reset_old_signature = ""
@@ -931,7 +1005,7 @@ class MainWindow(FluentWindow):
 
         # 1. Direct .rainyproj file selection
         if file_path.lower().endswith(".rainyproj"):
-            self._load_rainyproj_file(file_path)
+            self._open_project(file_path)
             return
 
         # 2. DOCX file selection
@@ -939,8 +1013,8 @@ class MainWindow(FluentWindow):
             from ..core.project_manager import project_manager
             auto_proj = project_manager.get_auto_project_path(os.path.basename(file_path))
             if os.path.exists(auto_proj):
-                # Instant load from the self-contained project!
-                self._load_rainyproj_file(auto_proj)
+                # Load from the self-contained project, behind the same progress window
+                self._open_project(auto_proj)
                 return
 
         # 3. First-time import or explicit re-import of DOCX
@@ -1004,9 +1078,68 @@ class MainWindow(FluentWindow):
             return
         self.open_file(file_path)
 
-    def _load_rainyproj_file(self, proj_path: str):
+    def _open_project(self, proj_path: str):
+        """Open a .rainyproj behind the same progress window as a script: the file is read on a worker thread (Cancel
+        works here), then the workspace is built on screen (no Cancel)."""
+        if self._gated:
+            return
+        if self._parsing:
+            self._notify_still_parsing()
+            return
+        self._begin_parse_ui("Opening project")
+        dlg = self._parse_dialog
+        if dlg is not None:
+            dlg.bar.setValue(15)
+            dlg.msg_lbl.setText("Reading the project file...")
+        worker = ProjectLoadWorker(proj_path)
+        worker.signals.finished.connect(lambda proj, p=proj_path: self._on_project_read(p, proj))
+        worker.signals.error.connect(self._on_project_read_error)
+        self._parse_worker = worker
+        self.thread_pool.start(worker)
+
+    def _on_project_read(self, proj_path: str, proj):
+        self._parse_worker = None
+        if proj is None or not proj.has_embedded_document():
+            # Unreadable, or an old project that needs its .docx: both are handled (with their own messages and, for
+            # the .docx, their own progress window) by the plain loader, so close this window first.
+            self._end_parse_ui()
+            self._load_rainyproj_file(proj_path, proj)
+            return
+        self._enter_build_phase("Building your workspace...")
+        self._finish_project_open(proj_path, proj)
+
+    def _finish_project_open(self, proj_path: str, proj):
+        try:
+            self._load_rainyproj_file(proj_path, proj)
+        except Exception as e:
+            logger.error(f"Opening the project failed: {e}", exc_info=True)
+            InfoBar.error(
+                title="Could not open the project",
+                content=str(e)[:200],
+                parent=self,
+                position=InfoBarPosition.TOP_RIGHT,
+                duration=5000
+            )
+        finally:
+            self._end_parse_ui()
+
+    def _on_project_read_error(self, err_msg: str):
+        self._parse_worker = None
+        self._end_parse_ui()
+        InfoBar.error(
+            title="Invalid Project",
+            content=f"Could not read the project: {err_msg[:160]}",
+            parent=self,
+            position=InfoBarPosition.TOP_RIGHT,
+            duration=3500
+        )
+
+    def _load_rainyproj_file(self, proj_path: str, proj=None):
+        """Builds the workspace from a project. `proj` is the already-read project (the background reader hands it
+        over); without it the file is read right here (kept for callers that want it all in one go)."""
         from ..core.project_manager import project_manager
-        proj = project_manager.load_project(proj_path)
+        if proj is None:
+            proj = project_manager.load_project(proj_path)
         if not proj:
             InfoBar.error(
                 title="Invalid Project",
@@ -1141,6 +1274,8 @@ class MainWindow(FluentWindow):
         dlg.vo_linked.connect(_on_vo_linked)
         dlg.vo_transcript_ready.connect(_on_vo_transcript_ready)
         dlg.exec()
+        # The Review tab inside may have changed what is kept (dropped takes, re-snapped silence): re-measure the VO
+        self.workspace_view.refresh_vo_length()
 
     def _sync_render_queue_indicator(self):
         from ..core.render_queue import render_queue

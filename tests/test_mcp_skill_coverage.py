@@ -19,7 +19,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INSTRUCTIONS = os.path.join(ROOT, "src", "core", "instructions.md")
 SKILL = os.path.join(ROOT, ".agents", "skills", "knot-vo-assembly", "SKILL.md")
 WELCOME_MAX_CHARS = 4500          # AI apps truncate server instructions; one long welcome hides the rules at the end
-TOOL_NAME = re.compile(r"`((?:get|apply|simulate|trigger)_[a-z_]+)`")
+TOOL_NAME = re.compile(r"`((?:get|apply|simulate|trigger|set)_[a-z_]+)`")
 TABLE_ROW = re.compile(r"^\|\s*`([a-z_-]+)`\s*\|")
 
 

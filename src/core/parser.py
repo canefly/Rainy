@@ -1353,21 +1353,67 @@ class ParseWorkerSignals(QObject):
     finished = Signal(object)
     error = Signal(str)
 
+class ParseCancelled(Exception):
+    """Raised inside a parse the editor cancelled, to stop it at its next checkpoint."""
+
+
 class DocxParseWorker(QRunnable):
-    """Zero-UI-Freeze Background Worker for parsing DOCX files."""
+    """Zero-UI-Freeze Background Worker for parsing DOCX files. cancel() stops it at the next progress checkpoint
+    (every few paragraphs) and nothing is reported back."""
     def __init__(self, file_path: str, fresh: bool = False):
         super().__init__()
         self.file_path = file_path
         self.fresh = fresh
         self.signals = ParseWorkerSignals()
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    def _report(self, pct: int, msg: str):
+        if self._cancelled:
+            raise ParseCancelled()
+        self.signals.progress.emit(pct, msg)
 
     def run(self):
         try:
             doc_state = parse_docx_file(
                 self.file_path,
-                progress_callback=self.signals.progress.emit,
+                progress_callback=self._report,
                 fresh=self.fresh,
             )
-            self.signals.finished.emit(doc_state)
+            if not self._cancelled:
+                self.signals.finished.emit(doc_state)
+        except ParseCancelled:
+            return
         except Exception as e:
-            self.signals.error.emit(str(e))
+            if not self._cancelled:
+                self.signals.error.emit(str(e))
+
+
+class ProjectLoadSignals(QObject):
+    finished = Signal(object)      # the loaded project, or None when the file is not a readable project
+    error = Signal(str)
+
+
+class ProjectLoadWorker(QRunnable):
+    """Reads a .rainyproj file (and the voiceover transcript it points to) off the main thread, so opening a big
+    project never freezes the window. Same cancel() idea as DocxParseWorker."""
+    def __init__(self, project_path: str):
+        super().__init__()
+        self.project_path = project_path
+        self.signals = ProjectLoadSignals()
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    def run(self):
+        try:
+            from .project_manager import project_manager
+            proj = project_manager.load_project(self.project_path)
+            if not self._cancelled:
+                self.signals.finished.emit(proj)
+        except Exception as e:
+            if not self._cancelled:
+                self.signals.error.emit(str(e))

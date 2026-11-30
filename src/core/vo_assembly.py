@@ -55,9 +55,9 @@ def has_cut_model(manifest: Optional[Dict[str, Any]]) -> bool:
     return bool(manifest) and int(manifest.get("version", 1)) >= 2 and bool(manifest.get("islands"))
 
 
-def build_cut_model(manifest: Dict[str, Any]) -> Optional[CutModel]:
-    """None for transcripts without speech islands (version 1): the export then keeps
-    the old continuous narration."""
+def _kept_clips(manifest: Dict[str, Any]):
+    """(clips, flags, decisions, detection): the VO ranges that survive silence removal and the Review tab's decisions,
+    across every VO part in global time. None when there is no cut model or nothing is kept."""
     if not has_cut_model(manifest):
         return None
     block = manifest.get("review") if isinstance(manifest.get("review"), dict) else {}
@@ -69,6 +69,27 @@ def build_cut_model(manifest: Dict[str, Any]) -> Optional[CutModel]:
     clips = sorted(R.compute_kept_ranges(manifest, flags, decisions, detection), key=lambda c: c["global_in"])
     if not clips:
         return None
+    return clips, flags, decisions, detection
+
+
+def trimmed_vo_seconds(transcript_path: str) -> Optional[float]:
+    """The real length of the voiceover timeline: all VO parts added up, silence and dropped takes removed. This is
+    what the top bar's "Est. Total" shows once a VO is imported. It only needs the kept ranges, so it skips the cut
+    spots (those look at the audio again and are not needed for a length). None when there is no usable transcript."""
+    manifest = load_vo_transcript_json(transcript_path)
+    kept = _kept_clips(manifest) if manifest else None
+    if kept is None:
+        return None
+    return round(sum(float(c["global_out"]) - float(c["global_in"]) for c in kept[0]), 3)
+
+
+def build_cut_model(manifest: Dict[str, Any]) -> Optional[CutModel]:
+    """None for transcripts without speech islands (version 1): the export then keeps
+    the old continuous narration."""
+    kept = _kept_clips(manifest)
+    if kept is None:
+        return None
+    clips, flags, decisions, detection = kept
     return CutModel(
         manifest=manifest,
         clips=clips,

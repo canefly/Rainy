@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from typing import Optional, List, Dict, Any, Tuple
 from PySide6.QtCore import QObject, Signal, QThread
 
-from .app_paths import find_binary
+from .app_paths import file_fingerprint, find_binary
 from .logger import get_logger
 
 logger = get_logger("FFmpegEncoder")
@@ -22,6 +22,7 @@ CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 # Cache detected hardware encoders so we only probe once per session
 _DETECTED_ENCODERS: Optional[Dict[str, bool]] = None
 _ENCODER_LOCK = threading.Lock()
+_VERSION_CACHE: Dict[Any, Tuple[bool, str, str]] = {}   # ffmpeg exe fingerprint -> its status
 
 
 def get_ffmpeg_path() -> Optional[str]:
@@ -37,6 +38,9 @@ def get_ffmpeg_status() -> Tuple[bool, str, str]:
     if not path:
         return False, "Not Found", ""
 
+    key = file_fingerprint(path)       # the same exe answers the same way: start it once, not on every label
+    if key is not None and key in _VERSION_CACHE:
+        return _VERSION_CACHE[key]
     try:
         proc = subprocess.run(
             [path, "-version"],
@@ -48,9 +52,12 @@ def get_ffmpeg_status() -> Tuple[bool, str, str]:
         )
         first_line = proc.stdout.splitlines()[0] if proc.stdout else "ffmpeg"
         version_part = first_line.split("Copyright")[0].strip()
-        return True, version_part, path
+        result = (True, version_part, path)
+        if key is not None:
+            _VERSION_CACHE[key] = result
+        return result
     except Exception as e:
-        return True, f"Detected ({os.path.basename(path)})", path
+        return True, f"Detected ({os.path.basename(path)})", path    # not remembered: a slow first start may pass next time
 
 
 def detect_available_encoders(force_refresh: bool = False) -> Dict[str, bool]:
@@ -142,12 +149,33 @@ def detect_available_encoders(force_refresh: bool = False) -> Dict[str, bool]:
         return results
 
 
-def get_hardware_status_summary() -> Tuple[str, str]:
+def cached_encoders() -> Optional[Dict[str, bool]]:
+    """What the encoder probe already found (this session or a past one), or None. Never starts ffmpeg and never
+    waits for the probe, so the screen can use it without freezing."""
+    if _DETECTED_ENCODERS is not None:
+        return dict(_DETECTED_ENCODERS)
+    try:
+        from .database import db
+        raw = db.get_setting("hw_encoders_cache")
+        data = json.loads(raw) if raw else None
+        return data if isinstance(data, dict) and data else None
+    except Exception:
+        return None
+
+
+def get_hardware_status_summary(wait: bool = True) -> Tuple[str, str]:
     """
     Returns (status_headline, best_encoder_name) for UI display.
     e.g. ("NVIDIA NVENC Ready", "h264_nvenc") or ("AMD AMF Ready", "h264_amf")
+    wait=False (used while a window is being drawn): if the probe has not finished yet, say "Checking hardware..."
+    right away instead of making the screen wait for ffmpeg.
     """
-    encoders = detect_available_encoders()
+    if wait:
+        encoders = detect_available_encoders()
+    else:
+        encoders = cached_encoders()
+        if encoders is None:
+            return "Checking hardware...", "libx264"
     if encoders.get("h264_nvenc") or encoders.get("hevc_nvenc"):
         return "NVIDIA NVENC Ready", "h264_nvenc"
     if encoders.get("h264_amf") or encoders.get("hevc_amf"):

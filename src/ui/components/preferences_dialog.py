@@ -1,4 +1,5 @@
 import os
+import threading
 import webbrowser
 from typing import Optional
 from PySide6.QtCore import Qt, Signal, QSize, QTimer, QThreadPool
@@ -36,6 +37,8 @@ from ...core.ffmpeg_encoder import (
     get_hardware_status_summary,
     get_encoder_catalog,
 )
+
+logger = get_logger("Preferences")
 
 
 def _set_qss_if_changed(widget: QWidget, qss: str):
@@ -425,6 +428,7 @@ class PreferencesWindow(FramelessWindow):
     document_opened = Signal(str)
     smpte_conforming_changed = Signal(bool)
     mcp_bridge_toggled = Signal(bool)
+    _status_ready = Signal(object)   # engine / hardware facts gathered off the main thread (see _start_status_refresh)
 
     def __init__(self, parent=None, initial_tab: int = 0):
         super().__init__(parent)
@@ -2029,8 +2033,9 @@ class PreferencesWindow(FramelessWindow):
         r_eng.addLayout(ec_col, 1)
 
         # Hardware Probe Pill
-        status_headline, best_enc = get_hardware_status_summary()
+        status_headline, best_enc = get_hardware_status_summary(wait=False)   # never make the window wait for ffmpeg
         hw_pill = QLabel(f"Hardware: {status_headline}")
+        self._hw_pill = hw_pill      # filled in for real by _apply_status when the background check is done
         is_dark = ThemeManager.is_dark
         badge_bg = "rgba(96, 205, 255, 0.15)" if is_dark else "rgba(0, 120, 212, 0.12)"
         badge_fg = "#60cdff" if is_dark else "#0078d4"
@@ -2522,10 +2527,67 @@ class PreferencesWindow(FramelessWindow):
         self._refresh_core_engines_tab()
         return widget
 
+    # --- Engine / hardware facts, gathered in the background ---------------------------------------------------
+    # Asking "is faster-whisper installed, is there a GPU, what ffmpeg version" loads the speech engine (about 3 s)
+    # and starts ffmpeg a few times. Doing that while the window is being drawn froze the whole app, so a worker
+    # thread gathers it and the labels fill in when it is done.
+    def _start_status_refresh(self):
+        if getattr(self, "_status_busy", False):
+            self._status_again = True              # asked again while running: run once more afterwards
+            return
+        self._status_busy = True
+        if not getattr(self, "_status_connected", False):
+            self._status_ready.connect(self._apply_status)
+            self._status_connected = True
+        threading.Thread(target=self._gather_status, daemon=True, name="engine-status").start()
+
+    def _gather_status(self):
+        out = {"engines": {}, "whisper": None, "hardware": None}
+        try:
+            from ...core.engine_manager import get_engine_status
+            from ...core.vo_engine import WhisperModelManager
+            for engine_id in ("libmpv", "ffmpeg", "whisper"):
+                try:
+                    out["engines"][engine_id] = get_engine_status(engine_id)
+                except Exception as e:
+                    logger.warning(f"Engine status for {engine_id} failed: {e}")
+            try:
+                out["whisper"] = WhisperModelManager.get_engine_status()
+            except Exception as e:
+                logger.warning(f"Speech engine status failed: {e}")
+            try:
+                out["hardware"] = get_hardware_status_summary()
+            except Exception as e:
+                logger.warning(f"Hardware status failed: {e}")
+        finally:
+            try:
+                self._status_ready.emit(out)
+            except RuntimeError:
+                pass                               # the window was closed and deleted while this ran
+
+    def _apply_status(self, payload):
+        self._status_busy = False
+        if payload.get("engines"):
+            self._apply_core_engines_status(payload["engines"])
+        if payload.get("whisper"):
+            self._apply_whisper_status(payload["whisper"])
+        hw = payload.get("hardware")
+        pill = getattr(self, "_hw_pill", None)
+        if hw and pill is not None:
+            try:
+                pill.setText(f"Hardware: {hw[0]}")
+            except RuntimeError:
+                pass
+        if getattr(self, "_status_again", False):
+            self._status_again = False
+            self._start_status_refresh()
+
     def _refresh_core_engines_tab(self):
-        from ...core.engine_manager import get_engine_status
+        self._start_status_refresh()
+
+    def _apply_core_engines_status(self, engines):
         for engine_id, ui in getattr(self, "_engine_ui_map", {}).items():
-            st = get_engine_status(engine_id)
+            st = engines.get(engine_id)
             if not st:
                 continue
             installed = st.get("installed", False)
@@ -3495,8 +3557,10 @@ class PreferencesWindow(FramelessWindow):
             os.startfile(MODEL_DIR)
 
     def _refresh_whisper_tab_state(self):
+        self._start_status_refresh()
+
+    def _apply_whisper_status(self, status):
         from ...core.vo_engine import WhisperModelManager
-        status = WhisperModelManager.get_engine_status()
         if hasattr(self, "whisper_engine_badge"):
             if status["installed"]:
                 ver = status["faster_whisper_version"]

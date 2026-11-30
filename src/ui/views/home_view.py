@@ -265,7 +265,9 @@ class ScriptParserDropCard(CardWidget):
             local_path = url.toLocalFile()
             lf = local_path.lower()
             if lf.endswith('.docx') or lf.endswith('.rainyproj'):
-                self.file_selected.emit(local_path)
+                # Hand the file over AFTER the drop has finished: opening runs inside this call otherwise, and
+                # Explorer (the drag source) stays stuck until the whole open is done.
+                QTimer.singleShot(0, lambda p=local_path: self.file_selected.emit(p))
                 event.acceptProposedAction()
                 return
 

@@ -551,7 +551,12 @@ def test_unified_open_file_loads_standalone_rainyproj_for_recent_docx(tmp_path, 
     try:
         # Opening via the docx path should detect proj_path and hydrate in-memory instantly
         win.open_file(docx_file)
-        qapp.processEvents()
+        # The project is read on a worker thread behind the progress window, so wait for it to finish
+        import time
+        end = time.time() + 20
+        while time.time() < end and (win._parsing or win.current_doc is None):
+            qapp.processEvents()
+            time.sleep(0.02)
 
         assert win.current_doc is not None
         assert win.current_doc.name == "RecentEpisode"

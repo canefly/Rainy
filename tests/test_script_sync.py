@@ -245,3 +245,27 @@ def test_retyping_a_card_time_in_the_script_shows_on_the_card_without_asking(win
     now = next(i for i in window.current_doc.items if i.id == item.id)
     assert now.start_seconds == 420.0
     assert wv.timeline_list.card_widgets[item.id].item.start_seconds == 420.0
+
+
+def test_a_line_with_a_trailing_nbsp_span_still_gets_its_time_written_back():
+    """Word ends some lines with a lone non-breaking-space span that block['text'] doesn't contain."""
+    from types import SimpleNamespace
+    from src.core.script_sync import write_times_into_blocks
+    text = "Play Star Bork 1 - Trim 8.mp4 14:53 -15:13"
+    blocks = [{"id": 191, "text": text, "spans": [{"text": text, "link": "https://x"}, {"text": " "}]}]
+    item = SimpleNamespace(raw_timestamp="14:53 - 15:13", is_single=False, sync_id=191,
+                           start_seconds=14 * 60 + 51 + 9 / 24, end_seconds=15 * 60 + 15 + 2 / 24)
+    assert write_times_into_blocks(blocks, item, 24)
+    assert blocks[0]["text"] == "Play Star Bork 1 - Trim 8.mp4 00:14:51:09 -00:15:15:02"
+    assert "".join(s["text"] for s in blocks[0]["spans"]) == blocks[0]["text"] + " "
+    assert blocks[0]["spans"][0]["link"] == "https://x"
+
+
+def test_a_side_the_editor_changed_is_written_as_the_card_shows_it_and_the_other_side_is_left_alone():
+    from types import SimpleNamespace
+    from src.core.script_sync import write_times_into_blocks
+    blocks = [{"id": 5, "text": "Play x.mp4 14:53 - 15:13", "spans": [{"text": "Play x.mp4 14:53 - 15:13"}]}]
+    item = SimpleNamespace(raw_timestamp="14:53 - 15:13", is_single=False, sync_id=5,
+                           start_seconds=891.9, end_seconds=913.0)          # only the In was moved
+    assert write_times_into_blocks(blocks, item, 30, shown_in="00:14:52:00", shown_out="00:15:13:02")
+    assert blocks[0]["text"] == "Play x.mp4 00:14:52:00 - 15:13"           # Out untouched: the writer's text stays

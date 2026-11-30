@@ -59,7 +59,10 @@ def _splice_block(block: Dict[str, Any], start: int, end: int, new: str) -> Opti
     text = block.get("text") or ""
     spans = copy.deepcopy(block.get("spans") or [])
     if spans:
-        if "".join(s.get("text", "") for s in spans) != text:
+        joined = "".join(s.get("text", "") for s in spans)
+        # Word often ends a line with an extra span (a lone non-breaking space) that `text` leaves out; offsets
+        # inside `text` are still valid for the spans then, so only a real mismatch gives up.
+        if joined != text and not joined.startswith(text):
             return None
         pos = 0
         for sp in spans:
@@ -78,8 +81,13 @@ def _splice_block(block: Dict[str, Any], start: int, end: int, new: str) -> Opti
     return out
 
 
-def write_times_into_blocks(blocks: List[Dict[str, Any]], item: ScriptItem, frame_base: Optional[int] = None) -> bool:
+def write_times_into_blocks(blocks: List[Dict[str, Any]], item: ScriptItem, frame_base: Optional[int] = None,
+                            shown_in: Optional[str] = None, shown_out: Optional[str] = None) -> bool:
     """Rewrites `item`'s timestamp inside its script line (in place in `blocks`) so the script says what the card says.
+
+    shown_in / shown_out are the card's own text (the Premiere timecode the editor is looking at when Auto-Conform
+    is on). A side the editor changed is written exactly as the card shows it, so no conform is applied on top of
+    the editor's choice; a side they didn't touch keeps the writer's text. Without them the script clock is used.
 
     Also updates item.raw_timestamp. Returns True when the script now matches the card, False when the timestamp
     couldn't be found (the script text was changed, or it sits across differently styled runs)."""
@@ -108,14 +116,14 @@ def write_times_into_blocks(blocks: List[Dict[str, Any]], item: ScriptItem, fram
             edits = []    # (span_start, span_end, new_text, new_ref)
             if is_range:
                 new_start = start_ref if round(_raw_to_seconds(g1, fb) * fb) == round(item.start_seconds * fb) \
-                    else format_raw_like(item.start_seconds, g1, fb)
+                    else (shown_in or format_raw_like(item.start_seconds, g1, fb))
                 new_end = end_ref if round(_raw_to_seconds(g2, fb) * fb) == round(item.end_seconds * fb) \
-                    else format_raw_like(item.end_seconds, g2, fb)
+                    else (shown_out or format_raw_like(item.end_seconds, g2, fb))
                 edits = [(*m.span(2), new_end), (*m.span(1), new_start)]       # end first so offsets stay valid
                 new_raw = f"{new_start} - {new_end}"
             else:
                 new_start = start_ref if round(_raw_to_seconds(g3, fb) * fb) == round(item.start_seconds * fb) \
-                    else format_raw_like(item.start_seconds, g3, fb)
+                    else (shown_in or format_raw_like(item.start_seconds, g3, fb))
                 edits = [(*m.span(3), new_start)]
                 new_raw = new_start
             work = block

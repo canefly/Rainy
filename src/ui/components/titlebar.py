@@ -470,6 +470,14 @@ class TitleBarStatsWidget(QWidget):
         # Redundant top notification suppressed per Cane's instruction
         pass
 
+    def set_est_total_source(self, from_vo: bool):
+        """Tell the editor what the total is made of (it switches when a voiceover is imported)."""
+        self.est_total_pill.setToolTip(
+            "Voiceover (every part added up, silence and dropped takes removed) plus the A-roll clips rippled into the timeline."
+            if from_vo else
+            "Sum of the A-roll card lengths. Import a voiceover to see the real timeline length instead."
+        )
+
     def update_stats(self, total: int, checked: int, total_seconds: float):
         self._last_total = total
         self._last_checked = checked
