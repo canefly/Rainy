@@ -1,0 +1,3 @@
+New: Export your script as a Word document (.docx), Markdown (.md) or plain text (.txt) from Export, Export Script.
+The exported script carries the timestamps you refined, not the writer's original times.
+It is a fresh, clean copy of the script text: no checked or pending marks, and your original document is left as it is. Embedded photos, colors and page layout are not carried over.
