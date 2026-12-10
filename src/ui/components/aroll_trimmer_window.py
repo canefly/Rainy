@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
     QWidget, QFrame, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QSizePolicy, QApplication
 )
 from qfluentwidgets import (
-    PushButton, PrimaryPushButton, TransparentToolButton, ToolButton, PrimaryToolButton,
+    PushButton, PrimaryPushButton, TransparentToolButton, TransparentToggleToolButton, ToolButton, PrimaryToolButton,
     FluentIcon, isDarkTheme, ComboBox, IconWidget
 )
 
@@ -900,6 +900,15 @@ class ARollTrimmerWindow(QWidget):
         top_row.addWidget(self.anchor_dropdown)
 
         top_row.addStretch(1)
+
+        # Keep this window above everything else (handy on one monitor, where the main window can't be reached)
+        self.pin_btn = TransparentToggleToolButton(FluentIcon.PIN, self)
+        self.pin_btn.setFixedSize(28, 28)
+        self.pin_btn.setFocusPolicy(Qt.NoFocus)
+        self.pin_btn.setToolTip("Keep this window on top")
+        self.pin_btn.setChecked(db.get_setting("clip_player_pinned", "false").lower() == "true")
+        self.pin_btn.toggled.connect(self._on_pin_toggled)
+        top_row.addWidget(self.pin_btn)
 
         # Loop ⇄ Edit state toggle (Edit enters trimming; Done applies and returns to loop)
         self.mode_btn = PushButton("Edit", self)
@@ -1796,6 +1805,42 @@ class ARollTrimmerWindow(QWidget):
     def hideEvent(self, event):
         self.flush_trim_overrides()
         super().hideEvent(event)
+
+    # --- Keep on top ---------------------------------------------------------------------------------------
+    def is_pinned(self) -> bool:
+        return self.pin_btn.isChecked()
+
+    def _on_pin_toggled(self, pinned: bool):
+        db.set_setting("clip_player_pinned", "true" if pinned else "false")
+        self.pin_btn.setToolTip("Pinned on top. Click to unpin." if pinned else "Keep this window on top")
+        self._apply_pin()
+
+    def _apply_pin(self):
+        """Raises or releases the window's always-on-top state without rebuilding the window, because the video
+        player is attached to its native handle and would go blank if Qt re-created it."""
+        pinned = self.is_pinned()
+        if sys.platform == "win32":
+            if not self.isVisible():
+                return                      # applied again in showEvent
+            import ctypes
+            from ctypes import wintypes
+            HWND_TOPMOST, HWND_NOTOPMOST = -1, -2
+            SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 0x0001, 0x0002, 0x0010
+            set_pos = ctypes.windll.user32.SetWindowPos
+            set_pos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                ctypes.c_int, wintypes.UINT]      # 64-bit handles, including the -1 / -2 markers
+            set_pos.restype = wintypes.BOOL
+            set_pos(wintypes.HWND(int(self.winId())), wintypes.HWND(HWND_TOPMOST if pinned else HWND_NOTOPMOST),
+                    0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+        else:
+            self.setWindowFlag(Qt.WindowStaysOnTopHint, pinned)
+            if self.isVisible():
+                self.show()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.is_pinned():
+            self._apply_pin()
 
     def closeEvent(self, event):
         if hasattr(self, "_waveform_worker") and self._waveform_worker is not None:

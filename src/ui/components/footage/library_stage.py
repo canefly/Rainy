@@ -1,11 +1,12 @@
 import os
 import webbrowser
 from typing import List, Optional
-from PySide6.QtCore import Qt, Signal, QUrl, QSize, QEvent, QItemSelection, QItemSelectionModel
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import Qt, Signal, QUrl, QSize, QEvent, QItemSelection, QItemSelectionModel, QPointF, QRectF
+from PySide6.QtGui import QDesktopServices, QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame, QTableView,
-    QHeaderView, QAbstractItemView, QSizePolicy
+    QHeaderView, QAbstractItemView, QSizePolicy, QApplication, QStyle,
+    QStyledItemDelegate, QStyleOptionViewItem
 )
 from qfluentwidgets import (
     PushButton, ToolButton, CheckBox, ComboBox, SearchLineEdit,
@@ -18,6 +19,54 @@ from ....core.render_queue import render_queue
 from ..widgets import safe_copy_to_clipboard, GpuSmoothScroller, MiddleClickAutoScroller
 from .library_model import FootageLibraryModel
 from .action_bar import BulkActionBar
+
+
+class LibraryCheckDelegate(QStyledItemDelegate):
+    """Draws the checkbox column: accent-filled box when ticked, outlined box when not.
+
+    Qt's default indicator all but disappears on the dark background. Clicks are
+    handled by the stage's event filter, so this only paints.
+    """
+
+    BOX = 16
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.set_colors("#4391E0", True)
+
+    def set_colors(self, accent: str, is_dark: bool):
+        self.fill = QColor(accent)
+        # Some themes have a near-white accent, where a white tick would vanish
+        self.tick = QColor("#16181d" if self.fill.lightnessF() > 0.7 else "#ffffff")
+        self.outline = QColor(255, 255, 255, 140) if is_dark else QColor(0, 0, 0, 120)
+
+    def paint(self, painter, option, index):
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        checked = opt.checkState == Qt.Checked
+        opt.features &= ~QStyleOptionViewItem.HasCheckIndicator
+        style = opt.widget.style() if opt.widget else QApplication.style()
+        style.drawControl(QStyle.CE_ItemViewItem, opt, painter, opt.widget)  # row background and hairline
+
+        box = QRectF(0, 0, self.BOX, self.BOX)
+        box.moveCenter(QRectF(opt.rect).center())
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        if checked:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(self.fill)
+            painter.drawRoundedRect(box, 4, 4)
+            pen = QPen(self.tick, 2)
+            pen.setCapStyle(Qt.RoundCap)
+            pen.setJoinStyle(Qt.RoundJoin)
+            painter.setPen(pen)
+            x, y = box.x(), box.y()
+            painter.drawPolyline([QPointF(x + 3.6, y + 8.4), QPointF(x + 6.6, y + 11.4), QPointF(x + 12.4, y + 4.9)])
+        else:
+            painter.setPen(QPen(self.outline, 1.2))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRoundedRect(box.adjusted(0.6, 0.6, -0.6, -0.6), 4, 4)
+        painter.restore()
 
 
 class FootageLibraryStage(QWidget):
@@ -158,6 +207,8 @@ class FootageLibraryStage(QWidget):
         self.table = QTableView(self)
         self.table.setObjectName("FootageLibraryTable")
         self.table.setModel(self.model)
+        self.check_delegate = LibraryCheckDelegate(self.table)
+        self.table.setItemDelegateForColumn(FootageLibraryModel.COL_CHECK, self.check_delegate)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.table.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
@@ -569,6 +620,12 @@ class FootageLibraryStage(QWidget):
         """)
         self.offline_banner_lbl.setStyleSheet("color: #f87171; font-size: 12px; border: none; background: transparent;")
 
+        accent = QColor(pal.get("accent", "#4391E0"))
+        rgb = f"{accent.red()}, {accent.green()}, {accent.blue()}"
+        selected_col = f"rgba({rgb}, 0.18)"
+        selected_hover_col = f"rgba({rgb}, 0.25)"
+        self.check_delegate.set_colors(accent.name(), is_dark)
+
         # Flat list: hairlines between rows, no outer box
         self.table.setStyleSheet(f"""
             QTableView#FootageLibraryTable {{
@@ -576,7 +633,7 @@ class FootageLibraryStage(QWidget):
                 border: none;
                 color: {text_col};
                 font-size: 12px;
-                selection-background-color: rgba(96, 165, 250, 0.14);
+                selection-background-color: transparent;
                 selection-color: {text_col};
                 outline: none;
             }}
@@ -587,6 +644,12 @@ class FootageLibraryStage(QWidget):
             }}
             QTableView#FootageLibraryTable::item:hover {{
                 background-color: {hover_col};
+            }}
+            QTableView#FootageLibraryTable::item:selected {{
+                background-color: {selected_col};
+            }}
+            QTableView#FootageLibraryTable::item:selected:hover {{
+                background-color: {selected_hover_col};
             }}
             QHeaderView {{ background-color: transparent; border: none; }}
             QHeaderView::section {{

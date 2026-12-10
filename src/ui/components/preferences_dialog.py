@@ -205,6 +205,27 @@ class UserProfileCard(QFrame):
         self.avatar.update()
 
 
+def server_status(snap) -> tuple:
+    """(card line, tone) for what rainy-api last told this install. `snap` is None when no license
+    check is running (dev builds with the gate off), so nothing is claimed."""
+    state = getattr(getattr(snap, "state", None), "value", None)
+    if state == "approved" and not snap.offline:
+        return "canefly-server: Connected", "ok"
+    if state == "approved":
+        return "canefly-server: Offline", "warn"
+    text, tone = {
+        "checking": ("Checking...", "muted"),
+        "unreachable": ("Offline", "warn"),
+        "pending": ("Waiting for approval", "warn"),
+        "needs_registration": ("Not registered", "warn"),
+        "revoked": ("Access revoked", "bad"),
+        "expired": ("Offline license ran out", "bad"),
+        "clock_skew": ("Check your system clock", "bad"),
+        "error": ("License problem", "bad"),
+    }.get(state, ("Not checked", "muted"))
+    return f"canefly-server: {text}", tone
+
+
 class HomeHeroCard(PrefCardFrame):
     """Windows 11 Settings Home top hero status card."""
     def __init__(self, icon: FluentIcon, title: str, subtitle: str, status_text: str, is_accent: bool = False, parent=None):
@@ -240,13 +261,8 @@ class HomeHeroCard(PrefCardFrame):
         col.addWidget(self.sub_lbl)
 
         self.status_lbl = QLabel(status_text, self)
-        self._is_accent = is_accent
-        accent = "#60cdff" if ThemeManager.is_dark else "#0078d4"
-        stat_col = accent if is_accent else "#34d399"
-        self.status_lbl.setStyleSheet(
-            f"font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif; "
-            f"font-size: 11.5px; font-weight: 600; color: {stat_col};"
-        )
+        self._tone = "accent" if is_accent else "plain"
+        self._style_status()
         col.addWidget(self.status_lbl)
 
         for lbl in (self.title_lbl, self.sub_lbl, self.status_lbl):
@@ -255,11 +271,30 @@ class HomeHeroCard(PrefCardFrame):
 
         layout.addLayout(col, 1)
 
+    def set_status(self, text: str, tone: str, tip: str = "") -> None:
+        self.status_lbl.setText(text)
+        self.status_lbl.setToolTip(tip or text)   # the card is narrow: long lines can be cut off
+        self._tone = tone
+        self._style_status()
+
+    def _style_status(self) -> None:
+        dark = ThemeManager.is_dark
+        color = {
+            "accent": "#60cdff" if dark else "#0078d4",
+            "ok": "#4ade80" if dark else "#16a34a",       # same green / amber as the title bar dot
+            "warn": "#f59e0b" if dark else "#d97706",
+            "bad": "#f87171" if dark else "#dc2626",
+            "muted": "#a1a1aa" if dark else "#52525b",
+        }.get(self._tone, "#34d399")
+        self.status_lbl.setStyleSheet(
+            f"font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif; "
+            f"font-size: 11.5px; font-weight: 600; color: {color};"
+        )
+
     def apply_theme(self):
         is_dark = ThemeManager.is_dark
         text_col = "#ffffff" if is_dark else "#18181b"
         muted = "#a1a1aa" if is_dark else "#52525b"
-        accent = "#60cdff" if is_dark else "#0078d4"
         self.title_lbl.setStyleSheet(
             f"font-family: 'Segoe UI Variable Display', 'Segoe UI', sans-serif; "
             f"font-size: 14.5px; font-weight: 700; color: {text_col};"
@@ -268,11 +303,7 @@ class HomeHeroCard(PrefCardFrame):
             f"font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif; "
             f"font-size: 12px; color: {muted};"
         )
-        stat_col = accent if self._is_accent else "#34d399"
-        self.status_lbl.setStyleSheet(
-            f"font-family: 'Segoe UI Variable Text', 'Segoe UI', sans-serif; "
-            f"font-size: 11.5px; font-weight: 600; color: {stat_col};"
-        )
+        self._style_status()
         f_theme = FluentTheme.DARK if is_dark else FluentTheme.LIGHT
         if hasattr(self, "icon_widget") and self.icon_widget and hasattr(self, "_icon"):
             self.icon_widget.setIcon(self._icon.icon(f_theme))
@@ -677,6 +708,11 @@ class PreferencesWindow(FramelessWindow):
         header_layout.addWidget(sub)
         return header_layout
 
+    def _on_server_state(self, snap) -> None:
+        left = snap.time_left_text() if getattr(snap, "offline", False) else ""
+        text, tone = server_status(snap)
+        self.hero_device.set_status(text, tone, f"{text} \u2022 {left} of offline use left" if left else "")
+
     # --- 0. Home Overview Tab (Windows 11 Settings Style) ---
     def _build_home_tab(self) -> QWidget:
         widget = QWidget()
@@ -696,11 +732,16 @@ class PreferencesWindow(FramelessWindow):
             FluentIcon.APPLICATION,
             "Canefly",
             "Rainy",
-            "canefly-server: Connected",
-            is_accent=True,
+            "",
             parent=widget
         )
         hero_row.addWidget(self.hero_device, 1)
+
+        from ...core.license_service import LicenseService
+        service = LicenseService.peek()
+        self._on_server_state(service.snapshot if service is not None else None)
+        if service is not None:
+            service.state_changed.connect(self._on_server_state)
 
         self.hero_vault = HomeHeroCard(
             FluentIcon.FOLDER,

@@ -22,6 +22,21 @@ The build history and reasoning live in [script-sync-and-timestamps-plan.md](scr
 6. **Stored value:** exact script seconds (`start_seconds` / `end_seconds`) in the project file. The text is always derived from them, so an edit survives flipping the switch.
 7. **The XML export uses `in_frame` / `out_frame`**, which already contain every hand edit.
 
+## Which times count (the editor's marks)
+
+Both are saved on the card in the project file and are off by default, so older projects load unchanged. Code: `src/core/timestamp_marks.py`.
+
+**Built**
+- **Don't use as A-roll** (card or script right-click). Left out of the Premiere XML (also when VO-locked or named in an assembly), the AI copilot's cue list and locks, the timestamp export, script-export time rewrites, counts, Est. Total, Mark All Done and the clip player's previous/next.
+- **Use as timestamp** on highlighted script text holding an In-Out pair. Loose forms such as `1.23 - 1.30` are accepted. The card takes the next free number (no other card is renumbered) and the nearest link.
+- Both survive script edits and reopening. A hand-made card goes when its line no longer says its time. **Re-import** clears both.
+
+**Not built**
+- A single time cannot be added; it needs an In and an Out.
+- Rainy does not guess from wording such as "do not use".
+- A loose form (`1.23`) is not rewritten in the script line when the card's time is edited.
+- An older Rainy version ignores **Don't use as A-roll** and would export that card.
+
 ## Worked example (Star Bork, Trim 8, card 22, 10 fps footage, start offset 0.06 s)
 
 - Writer wrote `14:53 - 15:13`.

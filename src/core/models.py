@@ -68,6 +68,9 @@ class ScriptItem:
     vo_has_adlib: bool = False
     vo_adlib_note: str = ""
     vo_status: str = "PENDING"    # PENDING | LOCKED | NEEDS_REVIEW
+    # The editor's own marks (see core/timestamp_marks.py); off for every project saved before them
+    excluded: bool = False        # "Don't use as A-roll"
+    manual: bool = False          # card made by hand from script text
 
     def __post_init__(self):
         if not self.meta:
@@ -95,6 +98,17 @@ class DocumentState:
     headings: List[Dict[str, Any]] = field(default_factory=list)
     links: List[str] = field(default_factory=list)
     checked_links: Dict[str, bool] = field(default_factory=dict)
+    non_footage_links: List[str] = field(default_factory=list)  # normalized URLs marked "Not footage"
+
+    def active_items(self) -> List[ScriptItem]:
+        """Cards that count: everything the editor has not marked "Don't use as A-roll"."""
+        return [it for it in self.items if not it.excluded]
+
+    def footage_links(self) -> List[str]:
+        """Script links that are expected to have a file on disk."""
+        from .parser import normalize_link
+        skipped = set(self.non_footage_links)
+        return [lk for lk in self.links if normalize_link(lk) not in skipped]
     checked_notes: Dict[str, bool] = field(default_factory=dict)
     link_colors: Dict[str, str] = field(default_factory=dict)
     page_geometry: Dict[str, float] = field(default_factory=lambda: {

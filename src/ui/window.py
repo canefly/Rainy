@@ -1249,11 +1249,15 @@ class MainWindow(FluentWindow):
             project_name=proj_name,
             vo_transcript_path=curr_vo_trans,
             vo_files=curr_vo_files,
+            non_footage_links=self.current_doc.non_footage_links,
         )
+        locate = []  # link to show in the script once the window has closed
+        dlg.locate_in_script_requested.connect(locate.append)
+        dlg.not_footage_changed.connect(self.workspace_view.set_non_footage_links)
 
         def _on_linked(folder: str, mapping: dict):
             self.workspace_view.set_footage_folder(folder, mapping)
-            total = len(self.current_doc.links)
+            total = len(self.current_doc.footage_links())
             matched = len(mapping)
             dir_name = os.path.basename(folder) or folder
             InfoBar.success(
@@ -1277,6 +1281,8 @@ class MainWindow(FluentWindow):
         dlg.exec()
         # The Review tab inside may have changed what is kept (dropped takes, re-snapped silence): re-measure the VO
         self.workspace_view.refresh_vo_length()
+        if locate:
+            self.workspace_view.locate_link_in_script(locate[-1])
 
     def _sync_render_queue_indicator(self):
         from ..core.render_queue import render_queue
@@ -1391,8 +1397,9 @@ class MainWindow(FluentWindow):
 
         footage = getattr(self.workspace_view, "footage_folder", "")
         linked_map = getattr(self.workspace_view, "linked_footage", {})
-        total_links = len(self.current_doc.links)
-        matched_count = len([lk for lk in self.current_doc.links if linked_map.get(normalize_link(lk)) or linked_map.get(lk)])
+        footage_links = self.current_doc.footage_links()
+        total_links = len(footage_links)
+        matched_count = len([lk for lk in footage_links if linked_map.get(normalize_link(lk)) or linked_map.get(lk)])
         missing_count = total_links - matched_count
 
         if total_links > 0 and missing_count > 0:
@@ -1420,7 +1427,7 @@ class MainWindow(FluentWindow):
             return
         from ..core.xml_exporter import export_fcp_xml_file, export_assembled_fcp_xml_file
         try:
-            has_vo_locks = any(getattr(it, "vo_cut_after_sec", None) is not None for it in self.current_doc.items)
+            has_vo_locks = any(getattr(it, "vo_cut_after_sec", None) is not None for it in self.current_doc.active_items())
             has_assembly = bool(getattr(self.current_doc, "timeline_assembly", None))
             if has_vo_locks or has_assembly:
                 export_assembled_fcp_xml_file(
@@ -1464,7 +1471,7 @@ class MainWindow(FluentWindow):
             with open(save_path, "w", encoding="utf-8") as f:
                 if is_csv:
                     f.write("Status,Start Timecode,End Timecode,Duration,Text,Speaker\n")
-                    for item in self.current_doc.items:
+                    for item in self.current_doc.active_items():
                         status = "Checked" if item.is_checked else "Pending"
                         speaker = (getattr(item, "speaker", "") or "").replace('"', '""')
                         clean_text = (item.text or "").replace('"', '""')
@@ -1472,7 +1479,7 @@ class MainWindow(FluentWindow):
                 else:
                     f.write(f"Rainy Timestamps Export - {doc_base}\n")
                     f.write("=" * 60 + "\n\n")
-                    for item in self.current_doc.items:
+                    for item in self.current_doc.active_items():
                         box = "[x]" if item.is_checked else "[ ]"
                         f.write(f"{box} {item.start_timecode} - {item.end_timecode} ({item.duration_seconds}s): {item.text}\n")
             InfoBar.success(

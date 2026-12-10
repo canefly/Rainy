@@ -24,7 +24,7 @@ def synced_blocks(doc: DocumentState, linked_footage: Optional[Dict[str, str]] =
     if resolver is None:
         from . import item_times
         resolver = item_times.resolve_item
-    for item in doc.items:
+    for item in doc.active_items():
         work = copy.copy(item)                      # write_times_into_blocks edits raw_timestamp: keep the real card as is
         try:
             r = resolver(work, linked_footage or {})

@@ -41,6 +41,7 @@ class ProjectData:
     checked_notes: List[str] = field(default_factory=list)
     checked_links: List[str] = field(default_factory=list)
     linked_footage: Dict[str, str] = field(default_factory=dict)
+    non_footage_links: List[str] = field(default_factory=list)
     notes_data: List[Dict[str, Any]] = field(default_factory=list)
     last_modified: float = field(default_factory=time.time)
 
@@ -223,6 +224,7 @@ class ProjectData:
             headings=list(self.headings),
             links=list(self.links),
             checked_links=checked_links_dict,
+            non_footage_links=list(self.non_footage_links),
             checked_notes=checked_notes_dict,
             link_colors=dict(self.link_colors),
             page_geometry=dict(self.page_geometry) if self.page_geometry else default_geom,
@@ -366,6 +368,7 @@ class ProjectManager:
                 checked_notes=list(raw.get("checked_notes", [])),
                 checked_links=list(raw.get("checked_links", [])),
                 linked_footage=dict(raw.get("linked_footage", {})),
+                non_footage_links=list(raw.get("non_footage_links", [])),
                 notes_data=list(raw.get("notes_data", [])),
                 last_modified=float(raw.get("last_modified", 0.0)),
                 raw_html=raw.get("raw_html", ""),

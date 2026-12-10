@@ -465,12 +465,13 @@ class TitleBarStatsWidget(QWidget):
         if is_offline:
             amber = "#f59e0b" if is_dark else "#d97706"
             self.user_name_lbl.setStyleSheet(f"color: {amber}; font-size: 10px; font-weight: 800; letter-spacing: 1px;")
-            self.status_dot._dot_color = Qt.yellow
+            self.status_dot.set_color(amber)
             if time_left:
                 self.user_name_lbl.setText(f"{name.upper()} • {time_left}")
         else:
             green = "#4ade80" if is_dark else "#16a34a"
             self.user_name_lbl.setStyleSheet(f"color: {green}; font-size: 10px; font-weight: 800; letter-spacing: 1px;")
+            self.status_dot.set_color(green)
 
     def trigger_copied(self, text: str = "Copied!"):
         # Redundant top notification suppressed per Cane's instruction

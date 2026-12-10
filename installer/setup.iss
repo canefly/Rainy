@@ -5,7 +5,7 @@
 ; ==============================================================================
 
 #define MyAppName "Rainy"
-#define MyAppVersion "2.3.0"
+#define MyAppVersion "2.4.0"
 #define MyAppPublisher "Canefly"
 #define MyAppURL "https://github.com/canefly/Rainy"
 #define MyAppExeName "Rainy.exe"

@@ -603,6 +603,29 @@ def fallback_frame_base() -> int:
     except (ValueError, TypeError):
         return 30
 
+def find_nearby_link(lines_arr: List[Dict[str, Any]], pivot_idx: int) -> Optional[str]:
+    """The footage link a timestamp on line `pivot_idx` belongs to: its own line first, then close neighbours."""
+    found_link = None
+    for offset in [0, -1, 1, 2, 3, 4]:
+        k = pivot_idx + offset
+        if 0 <= k < len(lines_arr):
+            check_line = lines_arr[k]
+            if "spans" in check_line:
+                for s in check_line["spans"]:
+                    if s.get("link"):
+                        found_link = s["link"]
+                        break
+            if not found_link and 'http' in check_line["text"]:
+                url_match = re.search(r'(https?:\/\/[^\s]+)', check_line["text"])
+                if url_match:
+                    found_link = url_match.group(1)
+            if not found_link and check_line.get("hiddenLinks"):
+                found_link = check_line["hiddenLinks"][0]
+            if found_link:
+                break
+    return found_link
+
+
 def extract_script_items(lines: List[Dict[str, Any]], existing_doc: Optional[DocumentState],
                          overrides: Dict[str, Any], frame_base: int = 24):
     """Finds every A-roll cue (timestamp + link) in a list of script lines.
@@ -656,25 +679,7 @@ def extract_script_items(lines: List[Dict[str, Any]], existing_doc: Optional[Doc
                 break
         pivot_idx = t_idx if t_idx is not None else pivot_i
 
-        # Search offsets [0, -1, 1, 2, 3, 4] for associated link
-        found_link = None
-        for offset in [0, -1, 1, 2, 3, 4]:
-            k = pivot_idx + offset
-            if 0 <= k < len(lines_arr):
-                check_line = lines_arr[k]
-                if "spans" in check_line:
-                    for s in check_line["spans"]:
-                        if s.get("link"):
-                            found_link = s["link"]
-                            break
-                if not found_link and 'http' in check_line["text"]:
-                    url_match = re.search(r'(https?:\/\/[^\s]+)', check_line["text"])
-                    if url_match:
-                        found_link = url_match.group(1)
-                if not found_link and check_line.get("hiddenLinks"):
-                    found_link = check_line["hiddenLinks"][0]
-                if found_link:
-                    break
+        found_link = find_nearby_link(lines_arr, pivot_idx)
 
         norm_link = normalize_link(found_link) if found_link else None
         if norm_link:
@@ -810,10 +815,10 @@ def extract_script_items(lines: List[Dict[str, Any]], existing_doc: Optional[Doc
                 if prev.sync_id == new_item.sync_id and prev.raw_timestamp == new_item.raw_timestamp:
                     matched_prev = prev
                     break
-            # 2. Same (start_timecode, end_timecode, meta)
+            # 2. Same (start_timecode, end_timecode, meta). Hand-made cards only ever match exactly (above).
             if not matched_prev:
                 for prev in unmatched_prev_items:
-                    if (prev.start_timecode == new_item.start_timecode and
+                    if (not prev.manual and prev.start_timecode == new_item.start_timecode and
                         prev.end_timecode == new_item.end_timecode and
                         prev.meta == new_item.meta):
                         matched_prev = prev
@@ -821,7 +826,7 @@ def extract_script_items(lines: List[Dict[str, Any]], existing_doc: Optional[Doc
             # 3. Same sync_id (when timestamp on that line was edited)
             if not matched_prev:
                 for prev in unmatched_prev_items:
-                    if prev.sync_id == new_item.sync_id:
+                    if not prev.manual and prev.sync_id == new_item.sync_id:
                         matched_prev = prev
                         break
 
@@ -829,10 +834,17 @@ def extract_script_items(lines: List[Dict[str, Any]], existing_doc: Optional[Doc
                 unmatched_prev_items.remove(matched_prev)
                 new_item.id = matched_prev.id
                 new_item.is_checked = matched_prev.is_checked or new_item.is_checked
+                new_item.excluded = matched_prev.excluded
                 if new_item.id in overrides:
                     ov = overrides[new_item.id]
                     new_item.start_timecode = ov.get("start_tc") or new_item.start_timecode
                     new_item.end_timecode = ov.get("end_tc") or new_item.end_timecode
+
+        from .timestamp_marks import carry_manual_items
+        carry_manual_items(items, existing_doc.items, lines)
+        for it in items:
+            if it.manual:
+                links_set.update(it.links)
 
         unmatched_prev_notes = list(existing_doc.notes)
         for new_note in notes:
@@ -1098,6 +1110,7 @@ def parse_docx_file(file_path: str, progress_callback=None, previous_doc: Option
         headings=headings,
         links=unique_links,
         checked_links=existing_doc.checked_links if existing_doc else {},
+        non_footage_links=list(existing_doc.non_footage_links) if existing_doc else [],
         checked_notes=existing_doc.checked_notes if existing_doc else {},
         link_colors=link_colors,
         page_geometry=page_geometry,

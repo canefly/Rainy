@@ -425,6 +425,7 @@ class Database:
             headings=data.get("headings", []),
             links=data.get("links", []),
             checked_links=data.get("checked_links", {}),
+            non_footage_links=data.get("non_footage_links", []),
             checked_notes=data.get("checked_notes", {}),
             link_colors=data.get("link_colors", {}),
             page_geometry=data.get("page_geometry", default_geom),

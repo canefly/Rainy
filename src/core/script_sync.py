@@ -218,15 +218,14 @@ def plan_script_sync(
     final: List[ScriptItem] = []
     added: List[ScriptItem] = []
     retimed: List[ScriptItem] = []
-    for row, new in enumerate(new_items, start=1):
+    for new in new_items:
         prev = prev_by_id.get(new.id)
         if prev is None:
-            new.row_index = row
             added.append(new)
             final.append(new)
             continue
         it = copy.deepcopy(prev)
-        it.row_index = row
+        it.row_index = new.row_index
         it.sync_id = new.sync_id
         it.text = new.text
         it.meta = new.meta or it.meta

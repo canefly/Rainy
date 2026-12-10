@@ -30,6 +30,16 @@ Each A-roll becomes a card on the right of the workspace, in order.
 
 The timeline strip under the video shows the cut as brackets that you can see and adjust, with zoom, so a wrong cut is easy to spot and fix. The card updates by itself when you apply.
 
+**You decide what counts.** Writers sometimes type a time you must not use, or Rainy misses one.
+
+| Do this | What happens |
+|---|---|
+| Right-click a card (not on its times), or the time in the script, **Don't use as A-roll** | The card is greyed and struck through. It is left out of the export and the counts. **Use as A-roll again** undoes it |
+| Highlight an In and Out in the script (for example `1:23 - 1:30`), right-click, **Use as timestamp** | A new card appears there with the next free number |
+| Right-click a card you added | **Change source link** or **Remove timestamp** |
+
+A new card takes the nearest link in the script as its footage, so check it. **Re-import** of the script clears these choices.
+
 Handy: **Edit, Mark All Items Done** ticks everything, and **Edit, Reset All Checklists** clears it.
 
 Next: [Editor Notes](guide:editor-notes)

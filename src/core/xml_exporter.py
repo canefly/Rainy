@@ -110,7 +110,7 @@ def footage_report(doc_state: DocumentState, linked_footage: Optional[Dict[str, 
     cache: Dict[str, Dict[str, Any]] = {}
     clips: List[Dict[str, Any]] = []
     problems: List[Dict[str, Any]] = []
-    for item in doc_state.items:
+    for item in doc_state.active_items():
         if getattr(item, "is_single", False) or not item.end_timecode:
             continue
         in_f, out_f = item_source_frames(item, linked_map, exact_fps, nominal_base, conform_on)
@@ -250,7 +250,7 @@ def generate_fcp_xml(
     files_meta: Dict[str, Dict[str, Any]] = {}
     file_id_counter = 1
 
-    for item in doc_state.items:
+    for item in doc_state.active_items():
         # Skip single-point timestamps / stray dialogue times without an in-and-out range
         if getattr(item, "is_single", False) or not item.end_timecode:
             continue
@@ -331,7 +331,7 @@ def generate_fcp_xml(
     
     curr_track_frame = 0
     clip_counter = 0
-    for item in doc_state.items:
+    for item in doc_state.active_items():
         # Rule: Only export genuine media cuts with valid IN and OUT ranges
         if getattr(item, "is_single", False) or not item.end_timecode:
             continue
@@ -512,7 +512,7 @@ def build_default_assembly_segments_from_locks(
             vo_total_sec = 0.0
 
     locked_items = [
-        it for it in doc_state.items
+        it for it in doc_state.active_items()
         if getattr(it, "vo_cut_after_sec", None) is not None
     ]
     locked_items.sort(key=lambda x: float(x.vo_cut_after_sec or 0.0))
@@ -836,6 +836,8 @@ def generate_assembled_fcp_xml(
 
         elif seg_type == "AROLL_CLIP":
             item_obj = items_by_id.get(seg.get("script_item_id", "")) or items_by_row.get(seg.get("row_index", -1))
+            if item_obj is not None and item_obj.excluded:
+                continue            # "Don't use as A-roll" also beats a saved or AI-supplied assembly
 
             if "in_frame" in seg and "out_frame" in seg:
                 in_frame = int(seg["in_frame"])

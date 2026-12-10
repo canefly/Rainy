@@ -1,0 +1,10 @@
+New: Right-click a timestamp card and choose "Don't use as A-roll" for times the writer did not mean as footage. It is greyed out and left out of the counts and the Premiere XML, and you can switch it back on any time.
+New: Highlight a time Rainy missed in the script, right-click it and choose "Use as timestamp" to make it a card.
+New: Right-click a link and choose "Not footage" for articles and reference pages, so they stop showing as missing.
+New: "Locate in script" shows you every place a link appears.
+Direct file links are now named after the file they point to.
+New: A pin button in the clip player keeps it on top while you work on one monitor.
+Ticked clips in the Library are now easy to see.
+Fixed: the dot beside your name in the top bar stayed yellow after Rainy reconnected.
+Fixed: the server status card in Preferences always said Connected. It now shows the real status.
+Your existing projects open unchanged.

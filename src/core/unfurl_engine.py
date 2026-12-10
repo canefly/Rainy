@@ -206,6 +206,19 @@ def infer_file_type_from_title(title: str, is_folder: bool = False, og_type: str
     return "LINK"
 
 
+def direct_file_name(url: str) -> str:
+    """Filename for a URL that points straight at a media/document file (".../photo.jpg?w=683"), else ""."""
+    try:
+        path = urllib.parse.urlsplit(url or "").path
+    except ValueError:
+        return ""
+    name = urllib.parse.unquote(path.rsplit("/", 1)[-1]).strip()
+    # "File:Name.jpg" is a wiki page about a file, not the file itself
+    if ":" in name or infer_file_type_from_title(name) == "LINK":
+        return ""
+    return name
+
+
 def _extract_meta_tag(html_text: str, keys: List[str]) -> str:
     """Extracts content from <meta property/name/itemprop='...'> tags."""
     for key in keys:
@@ -455,6 +468,12 @@ class UnfurlEngine(QObject):
                 duration_seconds=row.get("duration_seconds"),
                 duration_display=row.get("duration_display", ""),
             )
+            # Rows saved before direct file links were recognised are titled like a web page
+            name = direct_file_name(url)
+            if name and meta.file_type == "LINK" and meta.domain not in ("drive.google.com", "docs.google.com"):
+                meta.title = name
+                meta.file_type = infer_file_type_from_title(name)
+                meta.is_restricted = False
             with QMutexLocker(self._mutex):
                 self._cache[norm] = meta
                 self._cache[url] = meta
@@ -701,7 +720,24 @@ class UnfurlEngine(QObject):
         if "youtube.com" in domain or "youtu.be" in domain:
             return self._unfurl_youtube(url, domain, fetch_thumbnail=fetch_thumbnail)
 
-        # 3. General Open Graph Web Handler
+        # 3. Direct file link: there is no web page to read, the URL itself names the file
+        name = direct_file_name(url)
+        if name:
+            file_type = infer_file_type_from_title(name)
+            is_image = file_type == "IMAGE"
+            return LinkMetadata(
+                url=url,
+                title=name,
+                description=f"File hosted on {domain}.",
+                provider=domain,
+                domain=domain,
+                file_type=file_type,
+                thumbnail_url=url if is_image else None,
+                thumbnail_bytes=self.fetch_thumbnail_bytes(url) if (is_image and fetch_thumbnail) else None,
+                loading=False,
+            )
+
+        # 4. General Open Graph Web Handler
         return self._unfurl_general_web(url, domain, fetch_thumbnail=fetch_thumbnail)
 
     def _unfurl_google_drive(self, url: str, domain: str, fetch_thumbnail: bool = True) -> LinkMetadata:

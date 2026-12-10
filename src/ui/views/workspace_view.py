@@ -73,6 +73,8 @@ class WorkspaceView(QWidget):
         self.script_viewer.timestamp_sync_clicked.connect(self._on_script_timestamp_sync_clicked)
         self.script_viewer.timestamp_clicked.connect(self._on_script_timestamp_clicked)
         self.script_viewer.add_note_requested.connect(self._on_add_custom_note)
+        self.script_viewer.use_timestamp_requested.connect(self.add_manual_timestamp)
+        self.script_viewer.exclude_timestamp_requested.connect(self._on_script_exclude_timestamp)
         self.script_viewer.copy_feedback_requested.connect(self.copy_feedback_requested.emit)
         self.script_viewer.save_requested.connect(self._on_save_requested)
         self.script_viewer.pre_save_check = self._confirm_script_sync
@@ -90,6 +92,9 @@ class WorkspaceView(QWidget):
         self.timeline_list.setMinimumWidth(285)
         self.timeline_list.item_checked_changed.connect(self._on_item_checked_changed)
         self.timeline_list.item_times_edited.connect(self._on_item_times_edited)
+        self.timeline_list.exclude_requested.connect(self.set_item_excluded)
+        self.timeline_list.remove_requested.connect(self.remove_manual_timestamp)
+        self.timeline_list.link_change_requested.connect(self.set_item_source_link)
         self.timeline_list.sync_script_requested.connect(self._on_sync_script_requested)
         self.timeline_list.copy_feedback_requested.connect(self.copy_feedback_requested.emit)
         self.timeline_list.open_settings_requested.connect(self.open_settings_requested.emit)
@@ -140,6 +145,7 @@ class WorkspaceView(QWidget):
         self.links_drawer = LinksDrawer(win)
         self.links_drawer.link_checked_changed.connect(self._on_link_checked_changed)
         self.links_drawer.copy_feedback_requested.connect(self.copy_feedback_requested.emit)
+        self.links_drawer.locate_requested.connect(self.locate_link_in_script)
         self.links_drawer.hide()
 
         link_embed_controller.copy_feedback_requested.connect(self.copy_feedback_requested.emit)
@@ -230,6 +236,8 @@ class WorkspaceView(QWidget):
                 doc.vo_cues = [dict(c) for c in proj_data.vo_cues]
             self._save_auto_project()   # persist the wiped state now, or the old project comes back on next open
         elif proj_data:
+            from ...core.timestamp_marks import restore_marks
+            restore_marks(doc, getattr(proj_data, "items", []))
             checked_items_set = set(proj_data.checked_items)
             aroll_locks_map = getattr(proj_data, "aroll_locks", {}) or {}
             overrides_map = getattr(proj_data, "overrides", {}) or {}
@@ -283,6 +291,7 @@ class WorkspaceView(QWidget):
                 doc.checked_notes[k] = True
             for k in proj_data.checked_links:
                 doc.checked_links[k] = True
+            doc.non_footage_links = list(getattr(proj_data, "non_footage_links", []) or [])
             self.footage_folder = proj_data.footage_folder
             self.linked_footage = getattr(proj_data, "linked_footage", {})
             if getattr(proj_data, "vo_file_path", ""):
@@ -312,6 +321,7 @@ class WorkspaceView(QWidget):
         self.outline_panel.load_headings(doc.headings)
 
         # 2. Load Right Pane Timeline Cards with Link Colors & Linked Footage
+        self.timeline_list.source_links = list(doc.links)
         self.timeline_list.load_items(doc.items, doc.file_signature, doc.link_colors, getattr(self, "linked_footage", {}))
 
         # 3. Synchronize probed local media metadata & load drawers
@@ -417,6 +427,7 @@ class WorkspaceView(QWidget):
             checked_items=checked_item_ids,
             checked_notes=checked_note_ids,
             checked_links=checked_link_urls,
+            non_footage_links=list(self.current_doc.non_footage_links),
             notes_data=custom_notes_payload,
             raw_html=getattr(self.current_doc, "raw_html", ""),
             items=items_payload,
@@ -506,7 +517,7 @@ class WorkspaceView(QWidget):
     def mark_all_done(self):
         if not self.current_doc:
             return
-        for item in self.current_doc.items:
+        for item in self.current_doc.active_items():
             item.is_checked = True
         self.schedule_save()
         self.timeline_list.load_items(self.current_doc.items, self.current_doc.file_signature, self.current_doc.link_colors)
@@ -586,6 +597,16 @@ class WorkspaceView(QWidget):
             self.notes_drawer.show()
             self.notes_drawer.raise_()
             self.notes_drawer.activateWindow()
+
+    def locate_link_in_script(self, url: str):
+        self.links_drawer.hide()
+        self.script_viewer.locate_link(url)
+
+    def set_non_footage_links(self, links: list):
+        if not self.current_doc:
+            return
+        self.current_doc.non_footage_links = list(links)
+        self._save_auto_project()
 
     def toggle_links_drawer(self):
         if not self.links_drawer.isHidden():
@@ -894,6 +915,76 @@ class WorkspaceView(QWidget):
         self.schedule_save()
         self._recompute_stats()
 
+    # -- the editor's say over timestamps (see core/timestamp_marks.py) ------------------------------------------
+    def set_item_excluded(self, item_id: str, excluded: bool):
+        doc = self.current_doc
+        item = next((i for i in doc.items if i.id == item_id), None) if doc else None
+        if item is None:
+            return
+        item.excluded = bool(excluded)
+        card = self.timeline_list.card_widgets.get(item_id)
+        if card is not None:
+            card.refresh_marks()
+        self.timeline_list.apply_filter()
+        self.script_viewer.set_timestamp_marks(doc.items)
+        self._recompute_stats()
+        self.schedule_save()
+        self.copy_feedback_requested.emit("Won't be used as A-roll" if excluded else "Back in as A-roll")
+
+    def _on_script_exclude_timestamp(self, line_id: int, raw: str, excluded: bool):
+        from ...core.timestamp_marks import find_item
+        item = find_item(self.current_doc.items, line_id, raw) if self.current_doc else None
+        if item is not None:
+            self.set_item_excluded(item.id, excluded)
+
+    def _reload_cards(self):
+        """After a card is added or removed: redraw the list where it was."""
+        doc = self.current_doc
+        bar = self.timeline_list.scroll_area.verticalScrollBar()
+        where = bar.value()
+        self.timeline_list.source_links = list(doc.links)
+        self.timeline_list.load_items(doc.items, doc.file_signature, doc.link_colors, getattr(self, "linked_footage", {}))
+        bar.setValue(where)
+        self.script_viewer.set_timestamp_marks(doc.items)
+        self._recompute_stats()
+        self.schedule_save()
+
+    def add_manual_timestamp(self, line_id: int, selection: str):
+        doc = self.current_doc
+        if not doc:
+            return
+        from ...core.parser import generate_link_colors
+        from ...core.timestamp_marks import add_manual_item
+        item = add_manual_item(doc, line_id, selection)
+        if item is None:
+            self.copy_feedback_requested.emit("Couldn't add that: highlight an In and a later Out")
+            return
+        for link, color in generate_link_colors(doc.links).items():
+            doc.link_colors.setdefault(link, color)
+        self._reload_cards()
+        self.timeline_list.pulse_card(item.id)
+        self.copy_feedback_requested.emit(f"Added timestamp {item.row_index}" if item.links
+                                          else f"Added timestamp {item.row_index} (no source link nearby)")
+
+    def remove_manual_timestamp(self, item_id: str):
+        doc = self.current_doc
+        item = next((i for i in doc.items if i.id == item_id), None) if doc else None
+        if item is None or not item.manual:
+            return
+        doc.items.remove(item)
+        if doc.file_signature:
+            db.delete_override(doc.file_signature, item_id)
+        self._reload_cards()
+        self.copy_feedback_requested.emit("Timestamp removed")
+
+    def set_item_source_link(self, item_id: str, url: str):
+        doc = self.current_doc
+        item = next((i for i in doc.items if i.id == item_id), None) if doc else None
+        if item is None or not item.manual:
+            return
+        item.links = [url]
+        self._reload_cards()
+
     def _on_link_checked_changed(self, link: str, is_checked: bool):
         if not self.current_doc:
             return
@@ -946,9 +1037,10 @@ class WorkspaceView(QWidget):
         if not self.current_doc:
             return
 
-        total_arolls = len(self.current_doc.items)
-        checked_arolls = sum(1 for i in self.current_doc.items if i.is_checked)
-        total_duration_sec = sum(i.duration_seconds for i in self.current_doc.items)
+        counted = self.current_doc.active_items()
+        total_arolls = len(counted)
+        checked_arolls = sum(1 for i in counted if i.is_checked)
+        total_duration_sec = sum(i.duration_seconds for i in counted)
 
         # With a voiceover the timeline is the VO after silence and dropped takes are removed (all parts added up)
         # PLUS the A-roll clips, which the export ripples into the timeline between VO cuts (they do not play over
@@ -1089,8 +1181,8 @@ class WorkspaceView(QWidget):
             from ...core.item_times import conform_is_on
             vo_manifest = get_vo_manifest(self.current_doc)
             vo_segs = getattr(self.current_doc, "vo_segments", []) or []
-            locked_cnt = sum(1 for it in self.current_doc.items if getattr(it, "vo_status", "PENDING") == "LOCKED")
-            checked_cnt = sum(1 for it in self.current_doc.items if it.is_checked)
+            locked_cnt = sum(1 for it in self.current_doc.active_items() if getattr(it, "vo_status", "PENDING") == "LOCKED")
+            checked_cnt = sum(1 for it in self.current_doc.active_items() if it.is_checked)
             return {
                 "document_name": self.current_doc.name,
                 "file_path": self.current_doc.file_path,
@@ -1099,7 +1191,7 @@ class WorkspaceView(QWidget):
                 "sequence": footage_info.sequence_settings(fps),
                 "auto_conform_smpte": conform_is_on(),
                 "footage_folder": getattr(self, "footage_folder", ""),
-                "total_links": len(self.current_doc.links),
+                "total_links": len(self.current_doc.footage_links()),
                 "linked_footage_count": len(linked_map),
                 "vo_file_path": getattr(self.current_doc, "vo_file_path", ""),
                 "vo_files": vo_manifest.get("vo_files", []),
@@ -1108,7 +1200,7 @@ class WorkspaceView(QWidget):
                 "vo_files_manifest": vo_manifest.get("files", []),
                 "vo_total_duration_sec": vo_manifest.get("total_duration_sec", 0.0),
                 "vo_segment_count": len(vo_segs) or vo_manifest.get("total_segments", 0),
-                "total_aroll_items": len(self.current_doc.items),
+                "total_aroll_items": len(self.current_doc.active_items()),
                 "checked_aroll_items": checked_cnt,
                 "vo_locked_aroll_items": locked_cnt,
                 "timeline_cues": len(getattr(self.current_doc, "vo_cues", None) or []),
@@ -1207,6 +1299,11 @@ class WorkspaceView(QWidget):
             for lk in locks_list:
                 r_idx = lk.get("row_index")
                 it_id = lk.get("item_id")
+                if any(i.excluded and (i.id == it_id if it_id else i.row_index == r_idx)
+                       for i in self.current_doc.items):
+                    rejected.append({"row_index": r_idx,
+                                     "error": "the editor marked this card 'Don't use as A-roll'"})
+                    continue
                 if lk.get("after_cut_id"):
                     from ...core.vo_inner_cuts import find_inner
                     if cut_model is None or find_inner(cut_model.points, lk["after_cut_id"]) is None:
@@ -1243,8 +1340,8 @@ class WorkspaceView(QWidget):
                 "locked_rows": updated_rows,
                 "resolved_from_segments": resolved,
                 **({"rejected_locks": rejected} if rejected else {}),
-                "total_locked": sum(1 for it in self.current_doc.items if getattr(it, "vo_status", "PENDING") == "LOCKED"),
-                "total_items": len(self.current_doc.items),
+                "total_locked": sum(1 for it in self.current_doc.active_items() if getattr(it, "vo_status", "PENDING") == "LOCKED"),
+                "total_items": len(self.current_doc.active_items()),
             }
 
         elif action == "trigger_xml_export":
@@ -1323,7 +1420,7 @@ class WorkspaceView(QWidget):
     def _arolls(self):
         if not self.current_doc or not self.current_doc.items:
             return []
-        return [itm for itm in self.current_doc.items if not itm.is_single and bool(itm.end_timecode)]
+        return [itm for itm in self.current_doc.active_items() if not itm.is_single and bool(itm.end_timecode)]
 
     def toggle_aroll_edit_mode(self):
         """Alt+E: toggles the shared clip player (opens on the last played / first A-Roll card)."""
@@ -1457,7 +1554,7 @@ class WorkspaceView(QWidget):
     def _on_trimmer_prev_card(self):
         if not self.current_doc or not self.current_doc.items:
             return
-        arolls = [itm for itm in self.current_doc.items if not itm.is_single and bool(itm.end_timecode)]
+        arolls = [itm for itm in self.current_doc.active_items() if not itm.is_single and bool(itm.end_timecode)]
         if not arolls:
             return
         cur_idx = 0
@@ -1472,7 +1569,7 @@ class WorkspaceView(QWidget):
     def _on_trimmer_next_card(self):
         if not self.current_doc or not self.current_doc.items:
             return
-        arolls = [itm for itm in self.current_doc.items if not itm.is_single and bool(itm.end_timecode)]
+        arolls = [itm for itm in self.current_doc.active_items() if not itm.is_single and bool(itm.end_timecode)]
         if not arolls:
             return
         cur_idx = 0

@@ -1037,7 +1037,7 @@ def build_masked_script_payload(
     items_by_sync: Dict[int, List[Dict[str, Any]]] = {}
     aroll_manifest: List[Dict[str, Any]] = []
 
-    for item in doc_state.items:
+    for item in doc_state.active_items():
         from .xml_exporter import cue_footage_summary, item_source_frames
         in_frame, out_frame = item_source_frames(item, linked_map, exact_fps, nominal_base, conform_on)
         dur_frames = max(nominal_base, out_frame - in_frame)

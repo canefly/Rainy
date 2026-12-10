@@ -18,6 +18,7 @@ from ..theme import ThemeManager
 from .widgets import GpuSmoothScroller, MiddleClickAutoScroller, get_display_frame_interval_ms, safe_copy_to_clipboard
 from .link_embed_card import link_embed_controller
 from .find_bar import FindBar
+from ...core.timestamp_marks import parse_range, raw_key
 from ...core.parser import build_raw_html, SCRIPT_IMAGE_MAX_WIDTH
 from ...core.photo_censor import photo_censor, MANUAL_CENSOR, MANUAL_SAFE, MODEL_SIZE_DISPLAY
 
@@ -965,6 +966,8 @@ class ScriptViewer(QFrame):
     """Left Pane: Source Script viewer with Reading/Document Print Layout modes, Direct Edit Mode, and Word status bar."""
     timestamp_clicked = Signal(str)
     timestamp_sync_clicked = Signal(str, int)
+    use_timestamp_requested = Signal(int, str)             # script line id, text holding an In-Out pair
+    exclude_timestamp_requested = Signal(int, str, bool)   # script line id, timestamp, True = don't use
     add_note_requested = Signal(str)
     copy_feedback_requested = Signal(str)
     save_requested = Signal(list)   # edited blocks -> saved to the project file (the .docx is never written)
@@ -1745,6 +1748,7 @@ class ScriptViewer(QFrame):
         self._anchor_block_num_cache.clear()
         self._sync_link_map.clear()
         self._ts_link_map.clear()
+        self.set_timestamp_marks(getattr(doc_state, "items", []) or [], redraw=False)
         for item in (getattr(doc_state, "items", []) or []):
             first_link = item.links[0] if getattr(item, "links", None) else ""
             if first_link and first_link != "#":
@@ -1762,6 +1766,91 @@ class ScriptViewer(QFrame):
             self._page_geometry = dict(geom)
         self._raw_html = getattr(doc_state, "raw_html", "")
         self._update_display()
+
+    def set_timestamp_marks(self, items, redraw: bool = True):
+        """Which script times are cards, and which the editor marked "Don't use as A-roll"."""
+        self._card_marks = {(int(i.sync_id), raw_key(i.raw_timestamp)): bool(i.excluded) for i in items}
+        if redraw:
+            self._update_display()
+
+    def _strike_excluded_timestamps(self):
+        excluded = {key for key, skip in getattr(self, "_card_marks", {}).items() if skip}
+        if not excluded or self.is_edit_mode:
+            return
+        doc = self.browser.document()
+        spots = []
+        block = doc.begin()
+        while block.isValid():
+            it = block.begin()
+            while not it.atEnd():
+                frag = it.fragment()
+                target = self._time_anchor_target(frag.charFormat().anchorHref()) if frag.isValid() else None
+                if target and (target[0], raw_key(target[1])) in excluded:
+                    spots.append((frag.position(), frag.length()))
+                it += 1
+            block = block.next()
+        for start, length in spots:
+            cursor = QTextCursor(doc)
+            cursor.setPosition(start)
+            cursor.setPosition(start + length, QTextCursor.KeepAnchor)
+            fmt = QTextCharFormat()
+            fmt.setFontStrikeOut(True)
+            fmt.setForeground(QColor("#8b8f98"))
+            cursor.mergeCharFormat(fmt)
+
+    @staticmethod
+    def _time_anchor_target(href: str):
+        """(script line id, timestamp text) for a "time:" anchor, else None."""
+        if not href or not href.startswith("time:") or "?sync=" not in href:
+            return None
+        raw, _, sync = href[5:].partition("?sync=")
+        try:
+            return int(sync), raw
+        except ValueError:
+            return None
+
+    def _line_for_selection(self, position: int, pair):
+        """The script line id holding the selected In-Out pair, closest to where it was selected."""
+        data = self.browser.document().findBlock(position).userData()
+        here = getattr(data, "block_id", None)
+        blocks = self._blocks or []
+        at = next((n for n, b in enumerate(blocks) if b.get("id") == here), 0)
+        matches = [n for n, b in enumerate(blocks) if all(part in (b.get("text") or "") for part in pair)]
+        return blocks[min(matches, key=lambda n: abs(n - at))].get("id") if matches else None
+
+    def timestamp_menu_choices(self, pos):
+        """[(label, callback)] for right-clicking at `pos`: on a detected time, or on highlighted text."""
+        if self.is_edit_mode:
+            return []
+        cursor = self.browser.textCursor()
+        selected = cursor.selectedText().strip()
+        marks = getattr(self, "_card_marks", {})
+        target = self._time_anchor_target(self.browser.anchorAt(pos))
+        if target:
+            line_id, raw = target
+            key = (line_id, raw_key(raw))
+            if key in marks:
+                skip = marks[key]
+                label = "Use as A-roll again" if skip else "Don't use as A-roll"
+                return [(label, lambda: self.exclude_timestamp_requested.emit(line_id, raw, not skip))]
+            if not selected:
+                selected = raw
+        else:
+            line_id = None
+        pair = parse_range(selected)
+        if not pair:
+            return []
+        if line_id is None:
+            line_id = self._line_for_selection(cursor.selectionStart(), pair)
+        if line_id is None:
+            return []
+        key = (line_id, raw_key(f"{pair[0]} - {pair[1]}"))
+        if key in marks:
+            skip = marks[key]
+            label = "Use as A-roll again" if skip else "Don't use as A-roll"
+            return [(label, lambda: self.exclude_timestamp_requested.emit(line_id, f"{pair[0]} - {pair[1]}", not skip))]
+        return [(f"Use as timestamp: {pair[0]} - {pair[1]}",
+                 lambda: self.use_timestamp_requested.emit(line_id, selected))]
 
     def apply_vo_block_diffs(self, diffs: Dict[str, Dict[str, Any]], scroll_to_last_block: Optional[int] = None):
         """Updates VO alignment diff overlays on script paragraphs and refreshes the viewer."""
@@ -2039,6 +2128,10 @@ class ScriptViewer(QFrame):
                 seed = txt
         self.find_bar.open_bar(seed)
 
+    def locate_link(self, url: str):
+        """Jump to where the script uses this link, with the Find bar's count and arrows."""
+        self.find_bar.open_link(url)
+
     def _find_step(self, forward: bool):
         if not self.find_bar.isVisible():
             self.open_find()
@@ -2249,6 +2342,7 @@ class ScriptViewer(QFrame):
             self.browser.reset_photo_resources()
             self.browser.setHtml(wrapped)
             self._attach_block_user_data()
+            self._strike_excluded_timestamps()
             self.browser.set_page_layout(
                 self.view_mode,
                 self.paper_theme,
@@ -2400,6 +2494,10 @@ class ScriptViewer(QFrame):
             }}
         """)
 
+        timestamp_actions = [(menu.addAction(label), run) for label, run in self.timestamp_menu_choices(pos)]
+        if timestamp_actions:
+            menu.addSeparator()
+
         action_copy = menu.addAction("Copy (Ctrl+C)" if selected_text else "Copy Script (Ctrl+C)")
         action_select_all = menu.addAction("Select All (Ctrl+A)")
         action_edit_toggle = menu.addAction("Exit Edit Mode" if self.is_edit_mode else "Edit Script (Ctrl+E)")
@@ -2409,6 +2507,10 @@ class ScriptViewer(QFrame):
             action_note = menu.addAction(f"Add Note: '{selected_text[:22]}...'")
 
         res = menu.exec(self.browser.mapToGlobal(pos))
+        for action, run in timestamp_actions:
+            if res is action or (res is not None and res == action):
+                run()
+                return
         if res == action_copy:
             self.copy_selection()
         elif res == action_select_all:

@@ -16,6 +16,7 @@ from PySide6.QtGui import QTextCursor, QKeySequence, QShortcut
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLineEdit, QLabel, QToolButton
 
 from ..theme import ThemeManager
+from ...core.parser import normalize_link
 
 MAX_MATCHES = 5000
 
@@ -30,6 +31,7 @@ class FindBar(QFrame):
         self._index = -1
         self._regex_error = False
         self._slide: Optional[QPropertyAnimation] = None
+        self._link = ""  # normalized URL while locating a link; "" for a normal text find
 
         self.setObjectName("FindBar")
         self.setAttribute(Qt.WA_StyledBackground, True)
@@ -48,6 +50,18 @@ class FindBar(QFrame):
         self.input.textChanged.connect(lambda _t: self._search(keep_position=False))
         self.input.installEventFilter(self)
         lay.addWidget(self.input)
+
+        # Link mode: this tag takes the text box's place; clicking it returns to text find
+        self.link_tag = QToolButton(self)
+        self.link_tag.setObjectName("FindLinkTag")
+        self.link_tag.setCursor(Qt.PointingHandCursor)
+        self.link_tag.setFocusPolicy(Qt.NoFocus)
+        self.link_tag.setFixedHeight(26)
+        self.link_tag.setMaximumWidth(268)
+        self.link_tag.clicked.connect(lambda: self.open_bar())
+        self.link_tag.hide()
+        lay.addWidget(self.link_tag)
+        self.setFocusPolicy(Qt.StrongFocus)
 
         self.case_btn = self._toggle("Aa", "Match Case (Alt+C)")
         self.word_btn = self._toggle("ab", "Match Whole Word (Alt+W)")
@@ -140,6 +154,11 @@ class FindBar(QFrame):
                 border-radius: 5px; font-size: 12px; font-weight: 600;
             }}
             QToolButton:hover {{ background-color: {hover}; }}
+            QToolButton#FindLinkTag {{
+                background-color: rgba({pal['accent_rgb']}, 0.18);
+                border: 1px solid {accent};
+                padding: 0px 8px;
+            }}
             QToolButton:disabled {{ color: {muted}; }}
             QToolButton[findToggle="true"]:checked {{
                 background-color: rgba({pal['accent_rgb']}, 0.28);
@@ -149,18 +168,71 @@ class FindBar(QFrame):
 
     # ---- public API -----------------------------------------------------------
     def open_bar(self, seed_text: str = ""):
-        was_hidden = not self.isVisible()
+        self._set_link_mode("")
         if seed_text:
             self.input.setText(seed_text)
-        if was_hidden:
-            self.show()
-            self.raise_()
-            self._host.position_find_bar()
-            self._animate_in()
-            self._host.document().contentsChanged.connect(self._on_doc_changed)
+        self._present()
         self.input.setFocus(Qt.ShortcutFocusReason)
         self.input.selectAll()
         self._search(keep_position=False)
+
+    def open_link(self, url: str):
+        """Locate every place the script points at `url`, whatever words the link is behind."""
+        self._set_link_mode(url)
+        self._present()
+        self.setFocus(Qt.OtherFocusReason)
+        # Start from the first mention rather than whatever happens to be on screen
+        self._index = -1
+        self._matches = []
+        self._search(keep_position=False)
+
+    def _present(self):
+        was_hidden = not self.isVisible()
+        if was_hidden:
+            self.show()
+            self.raise_()
+        self.adjustSize()
+        self._host.position_find_bar()
+        if was_hidden:
+            self._animate_in()
+            self._host.document().contentsChanged.connect(self._on_doc_changed)
+
+    def _set_link_mode(self, url: str):
+        self._link = normalize_link(url) if url else ""
+        linking = bool(self._link)
+        self.input.setVisible(not linking)
+        for b in (self.case_btn, self.word_btn, self.regex_btn):
+            b.setVisible(not linking)
+        self.link_tag.setVisible(linking)
+        if linking:
+            short = re.sub(r"^https?://(www\.)?", "", url)
+            if len(short) > 32:
+                short = short[:31] + "…"
+            self.link_tag.setText(f"Link: {short}  ✕")
+            self.link_tag.setToolTip(f"{url}\nClick to go back to text search")
+
+    def _link_spans(self) -> List[tuple]:
+        """Document spans whose hyperlink target is the located URL, plus the URL typed as plain text."""
+        spans: List[tuple] = []
+        doc = self._host.document()
+        block = doc.begin()
+        while block.isValid():
+            it = block.begin()
+            while not it.atEnd():
+                frag = it.fragment()
+                href = frag.charFormat().anchorHref() if frag.isValid() else ""
+                if href and normalize_link(href) == self._link:
+                    start, end = frag.position(), frag.position() + frag.length()
+                    if spans and spans[-1][1] == start:  # one link split by bold/colour runs
+                        spans[-1] = (spans[-1][0], end)
+                    else:
+                        spans.append((start, end))
+                it += 1
+            block = block.next()
+        for m in re.finditer(r"https?://[^\s<>\"]+", doc.toPlainText()):
+            if normalize_link(m.group()) == self._link and not any(s < m.end() and m.start() < e for s, e in spans):
+                spans.append((m.start(), m.end()))
+        return sorted(spans)
 
     def close_bar(self):
         if not self.isVisible():
@@ -170,6 +242,7 @@ class FindBar(QFrame):
         except (RuntimeError, TypeError):
             pass
         self.hide()
+        self._set_link_mode("")
         self._matches = []
         self._index = -1
         self._host.set_find_matches([], None)
@@ -214,10 +287,13 @@ class FindBar(QFrame):
         self._index = -1
         self._set_error(False)
         try:
-            pattern = self._build_pattern()
+            pattern = None if self._link else self._build_pattern()
         except re.error:
             pattern = None
             self._set_error(True)
+
+        if self._link:
+            self._matches = self._link_spans()[:MAX_MATCHES]
 
         if pattern is not None:
             text = self._host.document().toPlainText()
@@ -232,7 +308,7 @@ class FindBar(QFrame):
             if prev_start is not None:
                 self._index = next((i for i, (s, _e) in enumerate(self._matches) if s >= prev_start), 0)
             else:
-                self._index = self._nearest_from_view()
+                self._index = 0 if self._link else self._nearest_from_view()
         self._publish(reveal=not keep_position)
 
     def _nearest_from_view(self) -> int:
@@ -257,7 +333,7 @@ class FindBar(QFrame):
 
     def _publish(self, reveal: bool):
         total = len(self._matches)
-        has_q = bool(self.input.text())
+        has_q = bool(self._link or self.input.text())
         if total:
             suffix = "+" if total >= MAX_MATCHES else ""
             self.count_lbl.setText(f"{self._index + 1} of {total}{suffix}")
@@ -283,18 +359,23 @@ class FindBar(QFrame):
 
     # ---- keyboard -------------------------------------------------------------
     def eventFilter(self, obj, event):
-        if obj is self.input and event.type() == event.Type.KeyPress:
-            key = event.key()
-            if key in (Qt.Key_Return, Qt.Key_Enter):
-                self.prev_match() if event.modifiers() & Qt.ShiftModifier else self.next_match()
-                return True
-            if key == Qt.Key_Escape:
-                self.close_bar()
-                return True
-            if key == Qt.Key_F3:
-                self.prev_match() if event.modifiers() & Qt.ShiftModifier else self.next_match()
-                return True
-            if key in (Qt.Key_Down, Qt.Key_Up):
-                self.next_match() if key == Qt.Key_Down else self.prev_match()
-                return True
+        if obj is self.input and event.type() == event.Type.KeyPress and self._handle_key(event):
+            return True
         return super().eventFilter(obj, event)
+
+    def keyPressEvent(self, event):
+        # Link mode has no text box, so the bar itself takes the keys
+        if not self._handle_key(event):
+            super().keyPressEvent(event)
+
+    def _handle_key(self, event) -> bool:
+        key = event.key()
+        if key in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_F3):
+            self.prev_match() if event.modifiers() & Qt.ShiftModifier else self.next_match()
+        elif key == Qt.Key_Escape:
+            self.close_bar()
+        elif key in (Qt.Key_Down, Qt.Key_Up):
+            self.next_match() if key == Qt.Key_Down else self.prev_match()
+        else:
+            return False
+        return True

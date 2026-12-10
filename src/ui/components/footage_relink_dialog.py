@@ -19,7 +19,7 @@ from ..theme import ThemeManager
 from ...core.database import db
 from ...core.parser import normalize_link
 from ...core.footage_matcher import FootageMatcher, FootageMatchItem, FootageScanWorker, is_still_item
-from ...core.unfurl_engine import format_bytes_display
+from ...core.unfurl_engine import format_bytes_display, unfurl_engine, direct_file_name
 from ...core.render_queue import render_queue, RenderJob
 from .widgets import safe_copy_to_clipboard, StatusDot, GpuSmoothScroller, MiddleClickAutoScroller
 from .footage import QueueStrip, FootageLibraryStage, TranscribeStage, ReviewStage
@@ -125,6 +125,8 @@ class FootageRelinkDialog(MessageBoxBase):
     vo_linked = Signal(str, list)           # (vo_file_path, vo_segments)
     vo_transcript_ready = Signal(str, list, list)  # (transcript_path, vo_files, vo_segments)
     vo_transcribe_requested = Signal(str)   # (vo_file_path)
+    locate_in_script_requested = Signal(str)  # (url)
+    not_footage_changed = Signal(list)        # normalized URLs marked "Not footage"
 
     def __init__(
         self,
@@ -138,6 +140,7 @@ class FootageRelinkDialog(MessageBoxBase):
         project_name: str = "",
         vo_transcript_path: str = "",
         vo_files: Optional[List[str]] = None,
+        non_footage_links: Optional[List[str]] = None,
     ):
         self._fallback_parent = None
         target_parent = parent or QApplication.activeWindow()
@@ -161,6 +164,11 @@ class FootageRelinkDialog(MessageBoxBase):
         self.vo_transcript_path = vo_transcript_path or ""
         self.vo_files: List[str] = list(vo_files or ([current_vo_path] if current_vo_path else []))
         self.match_items: List[FootageMatchItem] = []
+        # Links marked "Not footage" are kept out of match_items, so no count, copy or match sees them
+        self.non_footage: List[str] = list(non_footage_links or [])
+        self.excluded_items: List[FootageMatchItem] = []
+        self._selected: set = set()  # norm_url of the highlighted relink rows
+        self._select_anchor = ""
         self.card_widgets: List[QFrame] = []
         self._initial_stage_resolved = False
 
@@ -334,7 +342,7 @@ class FootageRelinkDialog(MessageBoxBase):
         filter_layout.setSpacing(8)
 
         self.filter_combo = ComboBox(self.relink_toolbar)
-        self.filter_combo.addItems(["All Files", "Linked Only", "Missing Only", "VFR"])
+        self.filter_combo.addItems(["All Files", "Linked Only", "Missing Only", "VFR", "Not footage"])
         self.filter_combo.setCurrentIndex(0)
         self.filter_combo.setFixedWidth(150)
         self.filter_combo.setFixedHeight(32)
@@ -610,13 +618,91 @@ class FootageRelinkDialog(MessageBoxBase):
         self.continue_lib_btn.hide()
         self.copy_missing_btn.hide()
 
-        worker = FootageScanWorker(self.footage_dir, self.links, self.manual_overrides)
+        worker = FootageScanWorker(self.footage_dir, self._footage_links(), self.manual_overrides)
         worker.signals.finished.connect(self._on_scan_finished)
         worker.signals.error.connect(self._on_scan_error)
         QThreadPool.globalInstance().start(worker)
 
+    def _footage_links(self) -> List[str]:
+        skipped = set(self.non_footage)
+        return [lk for lk in self.links if normalize_link(lk) not in skipped]
+
+    def _build_excluded_items(self):
+        skipped = set(self.non_footage)
+        self.excluded_items = []
+        for link in self.links:
+            norm = normalize_link(link)
+            if norm not in skipped or link == "#":
+                continue
+            meta = unfurl_engine.get_cached(link)
+            title = (meta.title if meta and meta.title else "") or direct_file_name(link) or link
+            self.excluded_items.append(FootageMatchItem(
+                url=link, norm_url=norm, title=title,
+                file_type=meta.file_type if meta else "LINK",
+                file_size_bytes=None, file_size_display="",
+            ))
+
+    def _set_not_footage(self, items: List[FootageMatchItem], excluded: bool):
+        norms = [it.norm_url for it in items]
+        if excluded:
+            self.non_footage += [n for n in norms if n not in self.non_footage]
+            self.match_items = [it for it in self.match_items if it.norm_url not in set(norms)]
+            for it in items:
+                self.manual_overrides.pop(it.norm_url, None)
+                self.manual_overrides.pop(it.url, None)
+        else:
+            self.non_footage = [n for n in self.non_footage if n not in set(norms)]
+            self.match_items += [
+                FootageMatchItem(
+                    url=it.url, norm_url=it.norm_url, title=it.title, file_type=it.file_type,
+                    file_size_bytes=None, file_size_display="",
+                )
+                for it in items
+            ]
+        self._selected.clear()
+        self.not_footage_changed.emit(list(self.non_footage))
+        self._rebuild_cards()
+        self.library_stage.set_items(self.match_items)
+        self._update_stats()
+        self._apply_filter()
+        if not excluded and self.footage_dir and os.path.isdir(self.footage_dir):
+            self._run_scan()  # the file may already be sitting in the folder
+
+    def _on_row_clicked(self, norm_url: str, modifiers):
+        order = [c.property("match_item").norm_url for c in self.card_widgets if not c.isHidden()]
+        if modifiers & Qt.ShiftModifier and self._select_anchor in order and norm_url in order:
+            a, b = sorted((order.index(self._select_anchor), order.index(norm_url)))
+            self._selected = set(order[a:b + 1])
+        else:
+            if modifiers & Qt.ControlModifier:
+                self._selected ^= {norm_url}
+            else:
+                self._selected = {norm_url}
+            self._select_anchor = norm_url
+        self._paint_selection()
+
+    def _paint_selection(self):
+        rgb = ThemeManager.get_palette().get("accent_rgb", "56, 189, 248")
+        for card in self.card_widgets:
+            on = card.property("match_item").norm_url in self._selected
+            card.setStyleSheet(card.property("base_qss") + (
+                f"QFrame#RelinkItemCard {{ background-color: rgba({rgb}, 0.16); }}" if on else ""
+            ))
+
+    def _selection_for(self, item: FootageMatchItem) -> List[FootageMatchItem]:
+        """The rows a right-click acts on: the highlighted set if the clicked row is part of it."""
+        if item.norm_url not in self._selected:
+            self._selected = {item.norm_url}
+            self._select_anchor = item.norm_url
+            self._paint_selection()
+        return [
+            c.property("match_item") for c in self.card_widgets
+            if not c.isHidden() and c.property("match_item").norm_url in self._selected
+        ]
+
     def _on_scan_finished(self, match_items: List[FootageMatchItem]):
-        self.match_items = match_items
+        # A scan started before a row was marked must not bring it back
+        self.match_items = [it for it in match_items if it.norm_url not in set(self.non_footage)]
         self.rescan_btn.setEnabled(True)
         self.browse_btn.setEnabled(True)
         self._rebuild_cards()
@@ -633,7 +719,7 @@ class FootageRelinkDialog(MessageBoxBase):
 
     def _populate_unscanned_list(self):
         matcher = FootageMatcher("")
-        self.match_items = matcher.match_links(self.links, self.manual_overrides)
+        self.match_items = matcher.match_links(self._footage_links(), self.manual_overrides)
         self._rebuild_cards()
         self.library_stage.set_items(self.match_items)
         self._update_stats()
@@ -712,7 +798,9 @@ class FootageRelinkDialog(MessageBoxBase):
             self.queue_strip.set_footage_status("Footage", f"{missing} missing", "warn")
         else:
             self.relink_status_dot.set_color("#94a3b8", "#0094a3b8")
-            self.confirm_banner_lbl.setText("No footage links found in this script.")
+            self.confirm_banner_lbl.setText(
+                "Every link is marked Not footage." if self.non_footage else "No footage links found in this script."
+            )
             self.continue_lib_btn.hide()
             self.copy_missing_btn.hide()
             self.queue_strip.set_footage_status("Footage", "none in script", "idle")
@@ -724,6 +812,7 @@ class FootageRelinkDialog(MessageBoxBase):
         self.filter_combo.setItemText(1, f"Linked ({linked})")
         self.filter_combo.setItemText(2, f"Missing ({missing})")
         self.filter_combo.setItemText(3, f"VFR ({vfr_count})")
+        self.filter_combo.setItemText(4, f"Not footage ({len(self.non_footage)})")
 
         self.copy_missing_btn.setEnabled(missing > 0)
         self.copy_missing_btn.setText(f"Copy missing links ({missing})")
@@ -793,7 +882,10 @@ class FootageRelinkDialog(MessageBoxBase):
             key=lambda it: 1 if (it.is_matched and it.matched_path and os.path.isfile(it.matched_path)) else 0
         )
 
-        for item in sorted_items:
+        self._build_excluded_items()
+
+        for item in sorted_items + self.excluded_items:
+            excluded = item.norm_url in set(self.non_footage)
             card = QFrame(self.list_container)
             card.setObjectName("RelinkItemCard")
             card.setFixedHeight(34)
@@ -808,9 +900,13 @@ class FootageRelinkDialog(MessageBoxBase):
             dot = QLabel(card)
             dot.setFixedSize(8, 8)
             dot.setStyleSheet(
-                f"background-color: {'#34d399' if is_online else '#fbbf24'}; border-radius: 4px; border: none;"
+                f"background-color: {'#94a3b8' if excluded else '#34d399' if is_online else '#fbbf24'};"
+                " border-radius: 4px; border: none;"
             )
-            dot.setToolTip("Linked" if is_online else ("Offline" if item.matched_path else "Missing"))
+            dot.setToolTip(
+                "Not footage" if excluded
+                else "Linked" if is_online else ("Offline" if item.matched_path else "Missing")
+            )
             c_layout.addWidget(dot, 0, Qt.AlignVCenter)
 
             # 2. Name + exception chips only
@@ -831,6 +927,8 @@ class FootageRelinkDialog(MessageBoxBase):
                 else:
                     tip = f"Not found in the footage folder. Double-click to locate.\nSource: {item.url}"
 
+            if excluded:
+                tip = f"Marked as not footage. Right-click to count it again.\nSource: {item.url}"
             if is_online and still:
                 tip += "\nDouble-click to open in your photo viewer"
             title_lbl = QLabel(primary_text, card)
@@ -846,7 +944,7 @@ class FootageRelinkDialog(MessageBoxBase):
             )
             name_box.addWidget(title_lbl, 1)
 
-            if not is_online:
+            if not is_online and not excluded:
                 name_box.addWidget(self._chip("OFFLINE" if item.matched_path else "MISSING", card, "warn", tip))
             if is_online and item.is_vfr and not still:
                 name_box.addWidget(self._chip(
@@ -897,8 +995,11 @@ class FootageRelinkDialog(MessageBoxBase):
             if is_online and still:
                 # Linked photo: open it in the default photo viewer (Locate stays in the right-click menu)
                 card.mouseDoubleClickEvent = lambda e, p=item.matched_path: self.library_stage._open_file_in_os(p)
-            else:
+            elif not excluded:
                 card.mouseDoubleClickEvent = lambda e, it=item: self._on_locate_file(it)
+            card.mousePressEvent = lambda e, n=item.norm_url: (
+                self._on_row_clicked(n, e.modifiers()) if e.button() == Qt.LeftButton else None
+            )
             card.setContextMenuPolicy(Qt.CustomContextMenu)
             card.customContextMenuRequested.connect(
                 lambda pos, it=item, c=card: self._show_card_context_menu(c.mapToGlobal(pos), it)
@@ -906,7 +1007,8 @@ class FootageRelinkDialog(MessageBoxBase):
 
             card.setProperty("match_item", item)
             card.setProperty("is_matched", is_online)
-            card.setStyleSheet(f"""
+            card.setProperty("excluded", excluded)
+            card.setProperty("base_qss", f"""
                 QFrame#RelinkItemCard {{
                     background-color: transparent;
                     border: none;
@@ -916,15 +1018,49 @@ class FootageRelinkDialog(MessageBoxBase):
                     background-color: {hover_col};
                 }}
             """)
+            card.setStyleSheet(card.property("base_qss"))
 
             self.list_layout.insertWidget(self.list_layout.count() - 1, card)
             self.card_widgets.append(card)
+        self._paint_selection()
 
     # -------------------------------------------------------------------------
     # Context Menus, Locate, Unlink, Transcode Queue Integration
     # -------------------------------------------------------------------------
     def _show_card_context_menu(self, global_pos, item: FootageMatchItem):
+        self._build_card_menu(item).exec(global_pos, ani=False)
+
+    def _locate_in_script(self, url: str):
+        self.locate_in_script_requested.emit(url)
+        self.accept()
+
+    def _build_card_menu(self, item: FootageMatchItem):
         menu = RoundMenu(parent=self)
+        selected = self._selection_for(item)
+        excluded = item.norm_url in set(self.non_footage)
+        targets = [it for it in selected if (it.norm_url in set(self.non_footage)) == excluded]
+        suffix = f" ({len(targets)})" if len(targets) > 1 else ""
+
+        mark_act = Action(
+            FluentIcon.ACCEPT if excluded else FluentIcon.REMOVE,
+            ("Count as footage" if excluded else "Not footage") + suffix, menu,
+        )
+        mark_act.triggered.connect(lambda *_: self._set_not_footage(targets, not excluded))
+
+        find_act = Action(FluentIcon.SEARCH, "Locate in script", menu)
+        find_act.triggered.connect(lambda *_: self._locate_in_script(item.url))
+
+        if excluded:
+            menu.addAction(mark_act)
+            menu.addAction(find_act)
+            open_act = Action(FluentIcon.SHARE, "Open Source Link in Browser", menu)
+            open_act.triggered.connect(lambda *_: webbrowser.open(item.url))
+            menu.addAction(open_act)
+            return menu
+
+        menu.addAction(find_act)
+        menu.addAction(mark_act)
+        menu.addSeparator()
 
         loc_act = Action(FluentIcon.FOLDER_ADD, "Locate File Manually...", menu)
         loc_act.triggered.connect(lambda: self._on_locate_file(item))
@@ -965,7 +1101,7 @@ class FootageRelinkDialog(MessageBoxBase):
         prop_act.triggered.connect(lambda: self._show_properties_dialog(item))
         menu.addAction(prop_act)
 
-        menu.exec(global_pos, ani=False)
+        return menu
 
     def _reveal_in_explorer(self, file_path: str):
         """
@@ -1212,6 +1348,10 @@ class FootageRelinkDialog(MessageBoxBase):
             item: FootageMatchItem = card.property("match_item")
             is_matched: bool = card.property("is_matched")
 
+            # "Not footage" rows appear only under their own filter
+            if bool(card.property("excluded")) != ("Not footage" in filter_text):
+                card.hide()
+                continue
             if "Linked" in filter_text and not is_matched:
                 card.hide()
                 continue

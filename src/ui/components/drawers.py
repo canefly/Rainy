@@ -10,7 +10,8 @@ from PySide6.QtWidgets import (
 from qframelesswindow import FramelessWindow
 from qfluentwidgets import (
     FluentTitleBar, MessageBoxBase, PushButton, PrimaryPushButton, ToolButton, FluentIcon, 
-    IconWidget, LineEdit, CheckBox, ProgressBar, SmoothScrollArea, ComboBox
+    IconWidget, LineEdit, CheckBox, ProgressBar, SmoothScrollArea, ComboBox,
+    RoundMenu, Action
 )
 from .widgets import MiddleClickAutoScroller, safe_copy_to_clipboard, CompactCheckBox, StatusDot
 from .titlebar import CaptionPinButton
@@ -843,6 +844,7 @@ class LinksDrawer(DrawerFrame):
     link_checked_changed = Signal(str, bool)
     copy_feedback_requested = Signal(str)
     relink_requested = Signal()
+    locate_requested = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(
@@ -1281,6 +1283,13 @@ class LinksDrawer(DrawerFrame):
             open_btn.clicked.connect(lambda _, l=link: webbrowser.open(l))
             c_layout.addWidget(open_btn, 0, Qt.AlignVCenter)
 
+            card.setContextMenuPolicy(Qt.CustomContextMenu)
+            card.customContextMenuRequested.connect(
+                lambda pos, l=link, c=card: self._show_link_menu(c.mapToGlobal(pos), l)
+            )
+            # The title label would otherwise show its own menu and swallow the right-click
+            lbl.setContextMenuPolicy(Qt.NoContextMenu)
+
             card.setProperty("raw_link_url", link)
             card.setProperty("link_url", link.lower())
             card.setProperty("is_checked", is_checked)
@@ -1302,6 +1311,22 @@ class LinksDrawer(DrawerFrame):
 
         self._update_all_done_button()
         self.apply_filter()
+
+    def _build_link_menu(self, link: str):
+        menu = RoundMenu(parent=self)
+        for icon, text, slot in (
+            (FluentIcon.SEARCH, "Locate in script", lambda: self.locate_requested.emit(link)),
+            (FluentIcon.COPY, "Copy URL", lambda: self._copy_link(link)),
+            (FluentIcon.SHARE, "Open in browser", lambda: webbrowser.open(link)),
+        ):
+            action = Action(icon, text, menu)
+            action.triggered.connect(lambda *_, s=slot: s())
+            menu.addAction(action)
+        return menu
+
+    def _show_link_menu(self, global_pos, link: str):
+        link_embed_controller.hide_immediately()
+        self._build_link_menu(link).exec(global_pos, ani=False)
 
     def _apply_link_style(self, card: QFrame, is_checked: bool):
         pal = ThemeManager.get_palette()

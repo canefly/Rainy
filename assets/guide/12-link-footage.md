@@ -13,6 +13,10 @@ Your script contains links to the clips. Rainy needs to know where those clips a
 5. Tick **Auto-relink others in same folder** if you want one found file to pull in its neighbours.
 6. Press **Open Library →** to check the result.
 
+Some links are only a reference, such as an article to copy a style from. Right-click the row and choose **Not footage** (Ctrl+click or Shift+click picks several first). It stops counting as missing. To undo, pick **Not footage** in the filter list, right-click it and choose **Count as footage**.
+
+Not sure what a link is for? Right-click it and choose **Locate in script**.
+
 In the **Library** tab, a yellow banner points out clips with a variable frame rate (VFR). These can drift out of sync in Premiere. Select them and press **Re-encode Clips** to convert them.
 
 If a clip is offline, the Library banner says so, with **Fix in Relink**.

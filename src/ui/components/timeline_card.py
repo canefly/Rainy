@@ -8,6 +8,8 @@ from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QGridLayout, QStackedLayout, QLabel, QWidget, QApplication
 )
 from qfluentwidgets import (
+    Action,
+    RoundMenu,
     CheckBox, FluentIcon, IconWidget, ToolButton, TransparentToolButton, CardWidget, isDarkTheme
 )
 
@@ -51,6 +53,32 @@ def measure_text_width(label: QLabel, *texts: str, pad: int = 2) -> int:
     label.ensurePolished()
     fm = label.fontMetrics()
     return max(fm.horizontalAdvance(t) for t in texts) + pad
+
+
+class _NotUsedVeil(QWidget):
+    """Greys out a card marked "Don't use as A-roll" and strikes through its times. Clicks pass through."""
+
+    def __init__(self, card: QFrame):
+        super().__init__(card)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+
+    def paintEvent(self, event):
+        card = self.parentWidget()
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.Antialiasing)
+            dark = ThemeManager.get_palette()["is_dark"]
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(28, 28, 30, 165) if dark else QColor(248, 249, 250, 175))
+            painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), 8, 8)
+            box = card.tc_container.geometry()
+            painter.setPen(QPen(QColor("#f87171"), 1.6))
+            rows = (0.3, 0.7) if card.is_compact else (0.5,)
+            for share in rows:
+                y = box.y() + box.height() * share
+                painter.drawLine(box.x() + 6, int(y), box.right() - 6, int(y))
+        finally:
+            painter.end()
 
 
 class InlineTimecodeLabel(QLabel):
@@ -126,6 +154,9 @@ class TimelineCueCard(QFrame):
     copy_feedback_requested = Signal(str)
     card_target_clicked = Signal(str, object)
     play_requested = Signal(str, object)  # (item_id, item) -> open shared clip player on loop
+    exclude_requested = Signal(str, bool)       # item id, True = don't use as A-roll
+    remove_requested = Signal(str)              # hand-made cards only
+    link_change_requested = Signal(str, str)    # hand-made cards only: item id, source link
 
     def __init__(self, item: ScriptItem, doc_signature: str = "", link_colors: Dict[str, str] = None, linked_footage: Dict[str, str] = None, parent=None):
         super().__init__(parent)
@@ -586,6 +617,9 @@ class TimelineCueCard(QFrame):
         # Standalone check only when unparented (in unit tests) to avoid high-frequency drag overhead
         if self.parent() is None:
             self.set_compact_mode(self.width() < 420)
+        veil = getattr(self, "_veil", None)
+        if veil is not None:
+            veil.setGeometry(self.rect())
 
     def set_highlighted(self, val: bool):
         if self._hl_timer and self._hl_timer.isActive():
@@ -854,6 +888,60 @@ class TimelineCueCard(QFrame):
         if getattr(self, '_link_meta', None) is not None:
             self.update_link_metadata(self._link_meta)
 
+    # --- "Don't use as A-roll" and hand-made cards -----------------------------------------------------
+    def refresh_marks(self):
+        """Shows or hides the greyed "not used" look to match the item."""
+        veil = getattr(self, "_veil", None)
+        if self.item.excluded:
+            if veil is None:
+                veil = self._veil = _NotUsedVeil(self)
+            veil.setGeometry(self.rect())
+            veil.show()
+            veil.raise_()
+            self.setToolTip("Not used as A-roll. Right-click to use it again.")
+        else:
+            if veil is not None:
+                veil.hide()
+            self.setToolTip("Timestamp you added. Right-click for options." if self.item.manual else "")
+        self.invalidate_cache()
+        self.update()
+
+    def build_context_menu(self, source_links=()) -> RoundMenu:
+        menu = RoundMenu(parent=self)
+        skip = self.item.excluded
+        use_act = Action(FluentIcon.ACCEPT if skip else FluentIcon.REMOVE_FROM,
+                         "Use as A-roll again" if skip else "Don't use as A-roll", menu)
+        use_act.triggered.connect(lambda: self.exclude_requested.emit(self.item.id, not skip))
+        menu.addAction(use_act)
+        if self.item.manual:
+            if source_links:
+                sub = RoundMenu("Change source link", menu)
+                for url in source_links:
+                    meta = unfurl_engine.get_cached(url)
+                    name = (meta.title if meta and meta.title and not meta.is_fallback else url)
+                    name = name if len(name) <= 60 else name[:57] + "..."
+                    act = Action(name, sub)
+                    act.setCheckable(True)
+                    act.setChecked(url in self.item.links)
+                    act.triggered.connect(lambda _=False, u=url: self.link_change_requested.emit(self.item.id, u))
+                    sub.addAction(act)
+                menu.addMenu(sub)
+            rm_act = Action(FluentIcon.DELETE, "Remove timestamp", menu)
+            rm_act.triggered.connect(lambda: self.remove_requested.emit(self.item.id))
+            menu.addAction(rm_act)
+        return menu
+
+    def contextMenuEvent(self, event):
+        link_embed_controller.schedule_hide()
+        owner, links = self.parent(), ()
+        while owner is not None:
+            if hasattr(owner, "source_links"):
+                links = owner.source_links
+                break
+            owner = owner.parent()
+        self.build_context_menu(links).exec(event.globalPos(), ani=False)
+        event.accept()
+
     def set_checked(self, checked: bool):
         self.cb.setChecked(checked)
         self.invalidate_cache()
@@ -981,6 +1069,7 @@ class TimelineCueCard(QFrame):
         cache_key = (
             w, h, int(round(dpr * 100)),
             bool(self.item.is_checked),
+            bool(self.item.excluded),
             bool(self.is_compact),
             getattr(self.item, "vo_status", "PENDING"),
             getattr(self.item, "vo_cut_after_sec", None),

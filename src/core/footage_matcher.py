@@ -6,7 +6,7 @@ from typing import Dict, List, Optional, Tuple
 from PySide6.QtCore import QObject, Signal, QRunnable
 
 from .parser import normalize_link
-from .unfurl_engine import LinkMetadata, unfurl_engine, format_bytes_display
+from .unfurl_engine import LinkMetadata, unfurl_engine, format_bytes_display, direct_file_name
 
 
 # Still-image handling: ffprobe reports a JPEG as a one-frame "MJPEG, 25 fps, 0s" video, so
@@ -157,7 +157,7 @@ class FootageMatcher:
                 continue
             norm = normalize_link(raw_link)
             cached_meta = unfurl_engine.get_cached(norm) or unfurl_engine.get_cached(raw_link)
-            title = cached_meta.title if (cached_meta and cached_meta.title) else os.path.basename(raw_link)
+            title = cached_meta.title if (cached_meta and cached_meta.title) else (direct_file_name(raw_link) or os.path.basename(raw_link))
             f_type = cached_meta.file_type if cached_meta else "LINK"
             f_bytes = cached_meta.file_size_bytes if cached_meta else None
             f_disp = cached_meta.file_size_display if cached_meta else ""

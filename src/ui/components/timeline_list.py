@@ -160,6 +160,9 @@ class TimelineList(QFrame):
     open_settings_requested = Signal(str)
     card_target_clicked = Signal(str, object)
     play_requested = Signal(str, object)
+    exclude_requested = Signal(str, bool)
+    remove_requested = Signal(str)
+    link_change_requested = Signal(str, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -175,6 +178,7 @@ class TimelineList(QFrame):
         self.card_widgets: Dict[str, TimelineCard] = {}
         self.card_list: List[TimelineCard] = []
         self.filtered_cards: List[TimelineCard] = []
+        self.source_links: List[str] = []       # offered by "Change source link" on hand-made cards
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 2, 8)
@@ -442,6 +446,11 @@ class TimelineList(QFrame):
             card.copy_feedback_requested.connect(self.copy_feedback_requested.emit)
             card.card_target_clicked.connect(self.card_target_clicked.emit)
             card.play_requested.connect(self.play_requested.emit)
+            card.exclude_requested.connect(self.exclude_requested.emit)
+            card.remove_requested.connect(self.remove_requested.emit)
+            card.link_change_requested.connect(self.link_change_requested.emit)
+            if item.excluded or item.manual:
+                card.refresh_marks()
             card.hide()
             
             self.card_widgets[item.id] = card
@@ -470,7 +479,7 @@ class TimelineList(QFrame):
             if mode == "Done":
                 is_match = card.item.is_checked
             elif mode in ("Pending", "Not Done"):
-                is_match = not card.item.is_checked
+                is_match = not card.item.is_checked and not card.item.excluded
             else:
                 is_match = True
             if is_match:
