@@ -1,0 +1,8 @@
+New: Rainy warns you when a footage file has uneven audio timestamps, the thing that makes clips shift out of place in Premiere.
+New: Right-click a flagged file in the Library and choose "Fix uneven audio". Re-encoding a variable frame rate file fixes its audio at the same time. Fix files before you start cutting them in Premiere.
+New: The Premiere XML imports with your media sorted into A-Roll, VO and Stills bins.
+The sequence and the exported .xml file are now named after your project.
+New: Your AI app can add Editor Notes to the script, and notes can be sorted in script order.
+Fixed: cards marked "Don't use as A-roll" could still be picked by the AI and end up in the XML.
+Fixed: relinked footage did not show up until you closed and reopened the window.
+Your existing projects open unchanged.
