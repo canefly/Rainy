@@ -227,6 +227,97 @@ def _sequence_head(seq: ET.Element, name: str, nominal_base: int, ntsc_str: str)
     return video, audio
 
 
+def project_title(doc_state: DocumentState) -> str:
+    """The script's name without its extension: what the sequence and the default .xml file are called."""
+    name = (getattr(doc_state, "name", "") or "").strip()
+    stem, ext = os.path.splitext(name)
+    if ext.lower() in (".docx", ".doc", ".txt", ".md") and stem.strip():
+        name = stem.strip()
+    return name or "Rainy Timeline"
+
+
+BIN_NAMES = ("A-Roll", "VO", "Stills")
+
+
+def with_project_bins(xml_content: str, title: str) -> str:
+    """Wraps a generated sequence in an FCP7 <project> whose media is sorted into bins, so Premiere imports the files
+    into A-Roll / VO / Stills instead of loose. Each file is defined once, on its bin's master clip; the sequence's
+    clips only reference it by id."""
+    root = ET.fromstring(xml_content.encode("utf-8"))
+    seq = root.find("sequence")
+    if seq is None:
+        return xml_content
+
+    definitions: Dict[str, ET.Element] = {}
+    bin_of: Dict[str, str] = {}
+    master_of: Dict[str, str] = {}
+    for clipitem in seq.iter("clipitem"):
+        f_el = clipitem.find("file")
+        if f_el is None:
+            continue
+        fid = f_el.get("id")
+        if len(f_el) and fid not in definitions:
+            definitions[fid] = ET.fromstring(ET.tostring(f_el))
+            ext = os.path.splitext(f_el.findtext("name", ""))[1].lower()
+            if ext in IMAGE_EXTS:
+                bin_of[fid] = "Stills"
+            elif clipitem.get("id", "").startswith("vo-clipitem"):
+                bin_of[fid] = "VO"
+            else:
+                bin_of[fid] = "A-Roll"
+            master_of[fid] = f"masterclip-{len(definitions)}"
+        for child in list(f_el):
+            f_el.remove(child)
+        f_el.text = None
+        if fid in master_of:
+            mc = ET.Element("masterclipid")
+            mc.text = master_of[fid]
+            clipitem.insert(list(clipitem).index(f_el), mc)
+
+    project = ET.Element("project")
+    ET.SubElement(project, "name").text = title
+    children = ET.SubElement(project, "children")
+    for bin_name in BIN_NAMES:
+        fids = [fid for fid in definitions if bin_of[fid] == bin_name]
+        if not fids:
+            continue
+        bin_el = ET.SubElement(children, "bin")
+        ET.SubElement(bin_el, "name").text = bin_name
+        bin_children = ET.SubElement(bin_el, "children")
+        for fid in fids:
+            definition = definitions[fid]
+            mid = master_of[fid]
+            clip = ET.SubElement(bin_children, "clip", id=mid)
+            ET.SubElement(clip, "masterclipid").text = mid
+            ET.SubElement(clip, "ismasterclip").text = "TRUE"
+            ET.SubElement(clip, "name").text = definition.findtext("name", "")
+            ET.SubElement(clip, "duration").text = definition.findtext("duration", "0")
+            clip.append(ET.fromstring(ET.tostring(definition.find("rate"))))
+            media = ET.SubElement(clip, "media")
+            first = True
+            for kind in ("video", "audio"):
+                if definition.find(f"media/{kind}") is None:
+                    continue
+                track = ET.SubElement(ET.SubElement(media, kind), "track")
+                item = ET.SubElement(track, "clipitem", id=f"{mid}-{kind}")
+                ET.SubElement(item, "masterclipid").text = mid
+                ET.SubElement(item, "name").text = definition.findtext("name", "")
+                if first:
+                    item.append(definition)
+                    first = False
+                else:
+                    ET.SubElement(item, "file", id=fid)
+                src = ET.SubElement(item, "sourcetrack")
+                ET.SubElement(src, "mediatype").text = kind
+                ET.SubElement(src, "trackindex").text = "1"
+
+    root.remove(seq)
+    children.append(seq)
+    root.append(project)
+    xml_str = ET.tostring(root, encoding="utf-8").decode("utf-8")
+    return f'<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE xmeml>\n{xml_str}'
+
+
 def _format_file_url(local_path: str) -> str:
     clean_p = os.path.abspath(local_path).replace("\\", "/")
     if not clean_p.startswith("/"):
@@ -259,7 +350,7 @@ def generate_fcp_xml(
 
     # Sequence settings: always spelled out in full (frame size, square pixels, progressive, timecode, audio) so
     # Premiere never falls back to its own guesses when the XML is imported.
-    video, audio = _sequence_head(seq, doc_state.name or "Rainy Timeline", nominal_base, ntsc_str)
+    video, audio = _sequence_head(seq, project_title(doc_state), nominal_base, ntsc_str)
     v_track = ET.SubElement(video, "track")
     a_track = ET.SubElement(audio, "track")
 
@@ -497,7 +588,7 @@ def export_fcp_xml_file(
         report=report,
     )
     with open(file_path, "w", encoding="utf-8") as f:
-        f.write(xml_content)
+        f.write(with_project_bins(xml_content, project_title(doc_state)))
 
 
 def build_default_assembly_segments_from_locks(
@@ -717,7 +808,7 @@ def generate_assembled_fcp_xml(
     seq = ET.SubElement(xmeml, "sequence")
 
     # Sequence settings: always spelled out in full (see _sequence_head)
-    video, audio = _sequence_head(seq, f"{doc_state.name or 'Rainy'} — Pre-Cut Assembly", nominal_base, ntsc_str)
+    video, audio = _sequence_head(seq, project_title(doc_state), nominal_base, ntsc_str)
     # Video Section (Track V1 = A-Roll Video)
     v1_track = ET.SubElement(video, "track")
     # Audio Section (Track A1 = Voiceover, Track A2 = A-Roll Native Audio)
@@ -1138,5 +1229,5 @@ def export_assembled_fcp_xml_file(
     )
     os.makedirs(os.path.dirname(os.path.abspath(file_path)), exist_ok=True)
     with open(file_path, "w", encoding="utf-8") as f:
-        f.write(xml_content)
+        f.write(with_project_bins(xml_content, project_title(doc_state)))
     return os.path.abspath(file_path)

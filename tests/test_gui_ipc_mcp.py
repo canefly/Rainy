@@ -319,7 +319,7 @@ def test_footage_details_over_the_real_bridge(qapp, tmp_path, monkeypatch):
     assert out["footage_warnings"][0]["row_index"] == 1 and "trimmed" in out["footage_note"]
     xml = open(out["exported_xml_path"], encoding="utf-8").read().split("<!DOCTYPE xmeml>\n", 1)[1]
     root = ET.fromstring(xml)
-    assert root.find("sequence/rate/timebase").text == "30"
+    assert root.find("project/children/sequence/rate/timebase").text == "30"
     assert {int(x.find("duration").text) for x in root.iter("file") if x.find("duration") is not None} == {104 * 30}
 
     view.mcp_ipc_server.stop()

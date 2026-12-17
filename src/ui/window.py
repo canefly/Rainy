@@ -1417,11 +1417,11 @@ class MainWindow(FluentWindow):
                 self._on_menu_set_footage()
                 return
 
-        doc_base = self.current_doc.name or "Sequence"
+        from ..core.xml_exporter import project_title
         save_path, _ = QFileDialog.getSaveFileName(
             self,
             "Export Premiere Pro XML Sequence",
-            f"{doc_base}_sequence.xml",
+            f"{project_title(self.current_doc)}.xml",
             "Premiere Pro XML (*.xml);;All Files (*.*)"
         )
         if not save_path:

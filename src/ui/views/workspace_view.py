@@ -1348,12 +1348,11 @@ class WorkspaceView(QWidget):
             }
 
         elif action == "trigger_xml_export":
-            from ...core.xml_exporter import export_assembled_fcp_xml_file
+            from ...core.xml_exporter import export_assembled_fcp_xml_file, project_title
             out_path = params.get("output_path", "")
             if not out_path:
                 base_dir = os.path.dirname(self.current_doc.file_path) if self.current_doc.file_path else os.path.expanduser("~")
-                clean_name = os.path.splitext(self.current_doc.name or "Rainy_Timeline")[0]
-                out_path = os.path.join(base_dir, f"{clean_name}_PreCut_Assembly.xml")
+                out_path = os.path.join(base_dir, f"{project_title(self.current_doc)}.xml")
 
             explicit_segs = params.get("assembly_segments")
             if explicit_segs:
@@ -1370,7 +1369,7 @@ class WorkspaceView(QWidget):
                 include_clip_markers=bool(params.get("include_clip_markers", False)),
                 report=report,
             )
-            self.copy_feedback_requested.emit("Exported Pre-Cut XML!")
+            self.copy_feedback_requested.emit("Exported XML!")
             from ...core.vo_assembly import review_note
             return {
                 "exported_xml_path": saved_xml,

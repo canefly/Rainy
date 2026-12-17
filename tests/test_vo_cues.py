@@ -56,7 +56,7 @@ def _v_tracks(xml):
 
 def _seq_markers(xml):
     return [{"name": m.find("name").text, "comment": m.find("comment").text, "in": int(m.find("in").text),
-             "out": int(m.find("out").text)} for m in _root(xml).find("sequence").findall("marker")]
+             "out": int(m.find("out").text)} for m in _root(xml).find(".//sequence").findall("marker")]
 
 
 # -- words ------------------------------------------------------------------------------------------------------------
