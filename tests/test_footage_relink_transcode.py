@@ -704,3 +704,31 @@ def test_photos_are_treated_as_stills_not_one_frame_videos(qapp, tmp_path):
     texts = [w.text() for w in card.findChildren(QLabel)]
     assert "Still" in texts and "VFR" not in texts and "25" not in texts
     dlg.close()
+
+
+def test_links_reach_the_workspace_while_the_window_is_still_open(qapp, tmp_path):
+    clip = tmp_path / "live.mp4"
+    clip.write_bytes(b"\x00" * 1024)
+    link = "https://example.com/assets/live.mp4"
+    dlg = FootageRelinkDialog(links=[link], current_footage_dir="", existing_linked={},
+                              doc_signature="test_live_links", parent=None)
+    live, closed = [], []
+    dlg.footage_changed.connect(lambda folder, mapping: live.append((folder, mapping)))
+    dlg.footage_linked.connect(lambda folder, mapping: closed.append(folder))
+
+    def item():
+        return FootageMatchItem(url=link, norm_url=link, title="live.mp4", file_type="video",
+                                file_size_bytes=1024, file_size_display="1 KB",
+                                matched_path=str(clip), match_tier="EXACT_NAME", is_matched=True)
+
+    dlg.footage_dir = str(tmp_path)
+    dlg._on_scan_finished([item()])                                  # a folder scan found the file
+    assert live == [(str(tmp_path), {link: str(clip)})]
+    assert not closed                                                # and the window hasn't closed
+
+    dlg._on_scan_finished([item()])                                  # same result again: nothing to announce
+    assert len(live) == 1
+
+    dlg._unlink_multiple_files(list(dlg.match_items))
+    assert live[-1] == (str(tmp_path), {})
+    dlg.close()

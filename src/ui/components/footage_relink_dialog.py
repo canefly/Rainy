@@ -121,7 +121,8 @@ class FootageRelinkDialog(MessageBoxBase):
     Strictly NO emojis are used in icons, labels, or badges.
     """
 
-    footage_linked = Signal(str, dict)      # (footage_folder, linked_footage_map)
+    footage_linked = Signal(str, dict)      # (footage_folder, linked_footage_map), once, on close
+    footage_changed = Signal(str, dict)     # same, live: the workspace behind the window follows along
     vo_linked = Signal(str, list)           # (vo_file_path, vo_segments)
     vo_transcript_ready = Signal(str, list, list)  # (transcript_path, vo_files, vo_segments)
     vo_transcribe_requested = Signal(str)   # (vo_file_path)
@@ -176,6 +177,7 @@ class FootageRelinkDialog(MessageBoxBase):
         self._initial_footage_dir = self.footage_dir
         self._initial_linked = dict(self.manual_overrides)
         self._committed = False
+        self._published = (self.footage_dir, dict(self._initial_linked))
 
         # Dialog Sizing: one fixed size for every tab so switching never makes the window jump
         parent_w = target_parent.width() if target_parent else 980
@@ -665,6 +667,8 @@ class FootageRelinkDialog(MessageBoxBase):
         self.library_stage.set_items(self.match_items)
         self._update_stats()
         self._apply_filter()
+        if excluded:
+            self._publish_links()
         if not excluded and self.footage_dir and os.path.isdir(self.footage_dir):
             self._run_scan()  # the file may already be sitting in the folder
 
@@ -710,6 +714,7 @@ class FootageRelinkDialog(MessageBoxBase):
         self._update_stats()
         self._apply_filter()
         self._resolve_initial_stage_if_needed()
+        self._publish_links()
 
     def _on_scan_error(self, err_msg: str):
         self.rescan_btn.setEnabled(True)
@@ -1165,6 +1170,7 @@ class FootageRelinkDialog(MessageBoxBase):
         self.library_stage.set_items(self.match_items)
         self._update_stats()
         self._apply_filter()
+        self._publish_links()
 
     def _launch_transcode(self, item: FootageMatchItem, preset_mode: str = "custom"):
         if not item or not item.matched_path or not os.path.isfile(item.matched_path):
@@ -1232,6 +1238,7 @@ class FootageRelinkDialog(MessageBoxBase):
         self.library_stage.set_items(self.match_items)
         self._update_stats()
         self._apply_filter()
+        self._publish_links()
 
     def _show_properties_dialog(self, item: FootageMatchItem):
         status_text = "Linked (Active)" if (item.is_matched and item.matched_path and os.path.isfile(item.matched_path)) else "Missing / Offline"
@@ -1303,6 +1310,7 @@ class FootageRelinkDialog(MessageBoxBase):
         self.library_stage.set_items(self.match_items)
         self._update_stats()
         self._apply_filter()
+        self._publish_links()
 
     def _auto_relink_siblings(self, sibling_dir: str):
         """Scans the sibling directory to automatically link any other missing assets."""
@@ -1378,6 +1386,14 @@ class FootageRelinkDialog(MessageBoxBase):
             for it in self.match_items
             if it.is_matched and it.matched_path and os.path.isfile(it.matched_path)
         }
+
+    def _publish_links(self):
+        """Hands the current links to the workspace right away, so it doesn't wait for this window to close."""
+        state = (self.footage_dir, self._current_linked_map())
+        if not self.footage_dir or state == self._published:
+            return
+        self._published = state
+        self.footage_changed.emit(state[0], dict(state[1]))
 
     def _commit_changes(self):
         """

@@ -48,6 +48,7 @@ This page is only the overview. The rules live in the guides: call `get_guide` w
 | `apply_script_vo_highlight` | Shows what the narrator actually said as colored overlays in the script viewer. |
 | `simulate_aroll_lock` | Locks and checks off A-Roll cards, saving where each plays in the VO. |
 | `trigger_xml_export` | Exports the 3-track Premiere XML and reports what it did. |
+| `add_editor_notes` | Adds notes to the editor's Editor Notes list for creative requests with no `@editor` tag, each pinned to its `[P#]` paragraph. Never changes the script. (Guide `search`.) |
 
 <!-- guide:assembly | building the timeline: order of steps, binding VO to script, locking A-Roll cards -->
 # Guide: Auto A-Roll & VO timeline assembly
@@ -214,6 +215,13 @@ When the user asks to find a word, character quote, scene, or timecode:
 - **VO audio search:** scan `get_vo_segments` for spoken words or phrases; return the matching segment id, in/out times, and source VO audio file.
 - **Script text search:** scan `get_masked_script_and_aroll` for character dialogue (e.g. `Neil:`, `Officer:`) or narration lines; return the paragraph index `[P#]`.
 - **A-Roll card search:** scan the cues for row numbers, timecodes, or footage filenames; return the card row, frame duration, and in/out (guide `timestamps` explains which form to quote).
+
+**Adding editor notes for creative requests with no `@editor` tag:**
+- Writers often ask for a graphic, shot, cut or text card in a line that has no `@editor` tag. Scan `get_masked_script_and_aroll` for those lines. Only add a note for a real production request (something the editor has to make or check), not for plain narration.
+- Call `add_editor_notes` with `notes: [{block_id, text}]`: `block_id` is the paragraph's `[P#]` number, `text` is the request in short words close to the script's wording. One note per request.
+- Do not add notes that the script already tags with `@editor`: those are already in the list.
+- The reply lists `added` and `skipped` (a repeat is skipped, never duplicated). Tell the editor in one line how many notes were added, and which paragraphs.
+- Notes never change the script. The editor can sort the list by "Script order" to see them in the order of the script.
 
 <!-- guide:media-health | project status, unlinked footage, lock status -->
 # Guide: Checklist & media health audit

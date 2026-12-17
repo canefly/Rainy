@@ -968,7 +968,7 @@ class ScriptViewer(QFrame):
     timestamp_sync_clicked = Signal(str, int)
     use_timestamp_requested = Signal(int, str)             # script line id, text holding an In-Out pair
     exclude_timestamp_requested = Signal(int, str, bool)   # script line id, timestamp, True = don't use
-    add_note_requested = Signal(str)
+    add_note_requested = Signal(str, int)
     copy_feedback_requested = Signal(str)
     save_requested = Signal(list)   # edited blocks -> saved to the project file (the .docx is never written)
 
@@ -2520,4 +2520,8 @@ class ScriptViewer(QFrame):
         elif action_save and res == action_save:
             self.save_edits()
         elif action_note and res == action_note:
-            self.add_note_requested.emit(selected_text)
+            # where the selection starts, so "Script order" can place the note in the script
+            start_block = cursor.document().findBlock(cursor.selectionStart())
+            ud = start_block.userData()
+            block_id = ud.block_id if isinstance(ud, ScriptBlockUserData) and ud.block_id is not None else start_block.blockNumber()
+            self.add_note_requested.emit(selected_text, int(block_id))

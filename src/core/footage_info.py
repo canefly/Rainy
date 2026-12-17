@@ -74,6 +74,11 @@ def footage_details(path: str) -> Dict[str, Any]:
         issues.append("interlaced footage in a progressive sequence")
     if not out["has_video"] and not out["has_audio"]:
         issues.append("the file has neither video nor audio")
+    if out["has_video"] and out["has_audio"]:
+        from . import audio_timestamps
+        drift = audio_timestamps.drift_seconds(path)
+        if audio_timestamps.is_uneven(drift):
+            issues.append(audio_timestamps.describe(drift))
     return out
 
 

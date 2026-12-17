@@ -419,6 +419,7 @@ class NotesDrawer(DrawerFrame):
         self.checked_state: Dict[str, bool] = {}
         self.empty_lbl = None
         self._custom_ids: set = set()
+        self._last_notes: List[EditorNote] = []
 
         target_parent = self.parentWidget() or QApplication.activeWindow()
         parent_w = target_parent.width() if target_parent else 900
@@ -436,6 +437,15 @@ class NotesDrawer(DrawerFrame):
         self.filter_combo.setFixedHeight(28)
         self.filter_combo.currentTextChanged.connect(self._on_filter_changed)
         toolbar.addWidget(self.filter_combo)
+
+        # Sort: "Added order" keeps the order notes were typed/imported; "Script order" follows the script's paragraphs
+        self.sort_combo = ComboBox(self.widget)
+        self.sort_combo.addItems(["Added order", "Script order"])
+        self.sort_combo.setCurrentIndex(0)
+        self.sort_combo.setFixedWidth(132)
+        self.sort_combo.setFixedHeight(28)
+        self.sort_combo.currentTextChanged.connect(self._on_sort_changed)
+        toolbar.addWidget(self.sort_combo)
 
         toolbar.addStretch(1)
 
@@ -592,7 +602,14 @@ class NotesDrawer(DrawerFrame):
         """Which notes the editor typed themselves: only those get a delete button."""
         self._custom_ids = set(ids)
 
+    def _on_sort_changed(self, text: str = ""):
+        self.load_notes(self._last_notes, self.checked_state)
+
     def load_notes(self, notes: List[EditorNote], checked_notes: Optional[Dict[str, bool]] = None):
+        self._last_notes = list(notes)
+        if self.sort_combo.currentText() == "Script order":
+            # Python's sort is stable, so notes in the same paragraph keep their added order
+            notes = sorted(notes, key=lambda n: n.block_id)
         self.notes = notes
         self.checked_state = checked_notes.copy() if checked_notes else {}
         self.note_cards.clear()

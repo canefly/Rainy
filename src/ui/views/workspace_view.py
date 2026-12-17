@@ -1002,12 +1002,12 @@ class WorkspaceView(QWidget):
             self.notes_drawer.hide()
         self.script_viewer.scroll_to_block(block_id)
 
-    def _on_add_custom_note(self, text: str):
+    def _on_add_custom_note(self, text: str, block_id: int = 0):
         if not self.current_doc:
             return
         new_note = EditorNote(
             id=str(uuid.uuid4()),
-            block_id=0,
+            block_id=block_id,
             text=text
         )
         self.current_doc.custom_notes.append(new_note)
@@ -1299,8 +1299,11 @@ class WorkspaceView(QWidget):
             for lk in locks_list:
                 r_idx = lk.get("row_index")
                 it_id = lk.get("item_id")
-                if any(i.excluded and (i.id == it_id if it_id else i.row_index == r_idx)
-                       for i in self.current_doc.items):
+                # Same lookup as lock_aroll_card: a stale item_id falls back to the row, so the check must too
+                target = next((i for i in self.current_doc.items if it_id and i.id == it_id), None)
+                if target is None and r_idx is not None:
+                    target = next((i for i in self.current_doc.items if i.row_index == int(r_idx)), None)
+                if target is not None and target.excluded:
                     rejected.append({"row_index": r_idx,
                                      "error": "the editor marked this card 'Don't use as A-roll'"})
                     continue
@@ -1412,7 +1415,53 @@ class WorkspaceView(QWidget):
             self.schedule_save()
             return result
 
+        elif action == "add_editor_notes":
+            return self._mcp_add_editor_notes(params)
+
         raise ValueError(f"Unknown Rainy MCP GUI action: {action}")
+
+    def _mcp_add_editor_notes(self, params: dict) -> dict:
+        """Adds AI-found notes to the Editor Notes list, each pinned to a script paragraph ([P#] = block_id)."""
+        raw_notes = params.get("notes")
+        if not isinstance(raw_notes, list) or not raw_notes:
+            raise ValueError("Pass notes: a list of {block_id, text}.")
+
+        block_count = len(getattr(self.current_doc, "blocks", []) or [])
+        existing = {(n.block_id, n.text.strip()) for n in self.current_doc.notes + self.current_doc.custom_notes}
+        added, skipped = [], []
+        for item in raw_notes:
+            text = str((item or {}).get("text") or "").strip()
+            try:
+                block_id = int((item or {}).get("block_id"))
+            except (TypeError, ValueError):
+                skipped.append({"text": text, "reason": "block_id is not a number"})
+                continue
+            if not text:
+                skipped.append({"block_id": block_id, "reason": "empty text"})
+                continue
+            if block_id < 0 or (block_count and block_id >= block_count):
+                skipped.append({"block_id": block_id, "reason": "no such paragraph"})
+                continue
+            if (block_id, text) in existing:
+                skipped.append({"block_id": block_id, "text": text, "reason": "already in the list"})
+                continue
+            note = EditorNote(id=str(uuid.uuid4()), block_id=block_id, text=text)
+            self.current_doc.custom_notes.append(note)
+            existing.add((block_id, text))
+            added.append({"id": note.id, "block_id": block_id, "text": text})
+
+        if added:
+            self.schedule_save()
+            all_notes = self.current_doc.notes + self.current_doc.custom_notes
+            self.notes_drawer.set_custom_ids([n.id for n in self.current_doc.custom_notes])
+            self.notes_drawer.load_notes(all_notes, self.current_doc.checked_notes)
+            self.notes_count_changed.emit(len(all_notes))
+
+        return {
+            "added": added,
+            "skipped": skipped,
+            "total_editor_notes": len(self.current_doc.notes) + len(self.current_doc.custom_notes),
+        }
 
     # --- Inline Clip Player (Loop) & A-Roll Editor ---
     # Entry point is the ▶ on each timestamp card. The shared trimmer window is recycled:

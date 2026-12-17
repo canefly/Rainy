@@ -1276,6 +1276,7 @@ class MainWindow(FluentWindow):
             self.workspace_view.set_vo_data(primary, vo_segments, vo_transcript_path=json_path, vo_files=vo_files)
 
         dlg.footage_linked.connect(_on_linked)
+        dlg.footage_changed.connect(self.workspace_view.set_footage_folder)
         dlg.vo_linked.connect(_on_vo_linked)
         dlg.vo_transcript_ready.connect(_on_vo_transcript_ready)
         dlg.exec()

@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Optional, List, Dict, Any, Tuple
 from PySide6.QtCore import QObject, Signal, QThread
 
+from . import audio_timestamps
 from .app_paths import file_fingerprint, find_binary
 from .logger import get_logger
 
@@ -286,7 +287,7 @@ class TranscodeConfig:
     preset: str = "p6"               # nvenc: p4..p7, x264: medium/slow
     max_height: Optional[int] = None # None = keep original, 1080 = downscale 4K to 1080p
     deinterlace: str = "auto"        # "auto" (bwdif if interlaced), "bwdif" (force), "yadif", "off"
-    audio_mode: str = "copy"         # Strictly copy per Cane's instruction
+    audio_mode: str = "copy"         # Copy, except files with uneven audio timestamps (rebuilt). "fix" = rebuild audio only, video untouched
     replace_original: bool = True    # Send original to Recycle Bin and swap
     custom_args: List[str] = field(default_factory=list)
 
@@ -433,8 +434,14 @@ class TranscodeWorker(QThread):
         has_audio = bool(probed and getattr(probed, "has_audio", True))
         audio_codec = (probed.audio_codec or "").lower() if probed else ""
 
+        uneven_source = has_audio and audio_timestamps.is_uneven(audio_timestamps.drift_seconds(self.source_path))
+        rebuilds_audio = uneven_source or self.config.audio_mode == "fix"
+
         if not has_audio:
             cmd.extend(["-an"])
+        elif uneven_source:
+            # Copying would carry the bad timestamps into the new file, and Premiere would still drift
+            cmd.extend(audio_timestamps.FIX_AUDIO_ARGS)
         elif any(x in audio_codec for x in ("pcm", "adpcm", "raw")) or self.config.audio_mode == "aac":
             # PCM/raw audio inside AVI/WAV cannot be safely copied into standard MP4 without container errors
             cmd.extend(["-c:a", "aac", "-b:a", "320k"])
@@ -447,6 +454,14 @@ class TranscodeWorker(QThread):
         # Extra custom arguments
         if self.config.custom_args:
             cmd.extend(self.config.custom_args)
+
+        if self.config.audio_mode == "fix":
+            # Only the audio is wrong: the video stream is copied bit for bit
+            cmd = [
+                ffmpeg_bin, "-y", "-v", "error", "-progress", "pipe:1", "-i", self.source_path,
+                "-map", "0:v:0", "-map", "0:a", "-c:v", "copy", *audio_timestamps.FIX_AUDIO_ARGS,
+                "-movflags", "+faststart",
+            ]
 
         cmd.append(self._temp_path)
 
@@ -541,6 +556,14 @@ class TranscodeWorker(QThread):
                 self._cleanup_temp()
                 self.finished.emit(False, "Generated file is empty or missing", "Invalid output file.")
                 return
+
+            # Never swap the original for a "fixed" file that is still uneven
+            if rebuilds_audio:
+                after = audio_timestamps.drift_seconds(self._temp_path)
+                if after is None or audio_timestamps.is_uneven(after):
+                    self._cleanup_temp()
+                    self.finished.emit(False, "The audio is still uneven after the fix, so the original was left as it was", "Audio fix failed.")
+                    return
 
             # If replace_original is False, rename to final output_path or sibling _CFR.mp4
             if not self.config.replace_original:

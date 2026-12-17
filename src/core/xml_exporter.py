@@ -137,6 +137,26 @@ def footage_report(doc_state: DocumentState, linked_footage: Optional[Dict[str, 
     }
 
 
+def _is_excluded_cut(doc_state: DocumentState, path: str, in_frame: int, out_frame: int,
+                     linked_map: Dict[str, str], exact_fps: float, nominal_base: int) -> bool:
+    """Whether a cut that names no card is really a card the editor marked "Don't use as A-roll": same file,
+    overlapping frames, and no card still in use covers it."""
+    def covers(item) -> bool:
+        if getattr(item, "is_single", False) or not item.end_timecode:
+            return False
+        files = (linked_map.get(normalize_link(lk)) or linked_map.get(lk) for lk in (item.links or []))
+        matched = next((f for f in files if f), None)
+        if not matched or os.path.normcase(os.path.normpath(matched)) != os.path.normcase(os.path.normpath(path)):
+            return False
+        a, b = item_source_frames(item, linked_map, exact_fps, nominal_base, item_times.conform_is_on())
+        return a < out_frame and in_frame < b
+
+    if not path:
+        return False
+    return (any(it.excluded and covers(it) for it in doc_state.items)
+            and not any(covers(it) for it in doc_state.active_items()))
+
+
 def default_sequence_fps() -> float:
     """The sequence frame rate when nobody asked for one: 30 fps, unless the editor chose another in Preferences."""
     try:
@@ -857,6 +877,15 @@ def generate_assembled_fcp_xml(
                     if cand:
                         local_matched = cand
                         break
+
+            if item_obj is None and _is_excluded_cut(doc_state, local_matched, in_frame, out_frame,
+                                                     linked_map, exact_fps, nominal_base):
+                if report is not None:
+                    report.setdefault("skipped_not_aroll", []).append({
+                        "file": os.path.basename(local_matched),
+                        "reason": "the editor marked this clip 'Don't use as A-roll'",
+                    })
+                continue
 
             f_info = _get_assembled_file_info(local_matched) if local_matched else None
 

@@ -4,6 +4,7 @@ from PySide6.QtCore import Qt, QAbstractTableModel, QModelIndex, Signal
 from PySide6.QtGui import QColor, QFont
 
 from ...theme import ThemeManager
+from ....core import audio_timestamps
 from ....core.footage_matcher import FootageMatchItem, is_still_item
 from .stills import still_format_label, thumbnail_tooltip_html
 from ....core.render_queue import render_queue
@@ -247,6 +248,9 @@ class FootageLibraryModel(QAbstractTableModel):
                     tone = "warn"
                 if is_interlaced:
                     flags.append("INTERLACED")
+                    tone = "warn"
+                if audio_timestamps.is_uneven(audio_timestamps.cached_drift(it.matched_path)):
+                    flags.append("UNEVEN AUDIO")
                     tone = "warn"
 
             job_status = ""

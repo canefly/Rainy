@@ -1083,6 +1083,10 @@ def build_masked_script_payload(
         aroll_manifest.append(entry)
         items_by_sync.setdefault(item.sync_id, []).append(entry)
 
+    # Lines the editor marked "Don't use as A-roll". Passed on as plain text they still read like a clip (times and
+    # quote included), and the AI puts them back into the export by hand, so their text is withheld.
+    off_syncs = {it.sync_id for it in doc_state.items if it.excluded} - set(items_by_sync)
+
     masked_lines: List[Dict[str, Any]] = []
     for block in doc_state.blocks:
         b_id = block.get("id", 0)
@@ -1093,6 +1097,15 @@ def build_masked_script_payload(
 
         raw_text = (block.get("text") or "").strip()
         cues_here = items_by_sync.get(b_id, [])
+
+        if b_id in off_syncs:
+            masked_lines.append({
+                "block_id": b_id,
+                "tag": f"[P{b_id}]",
+                "type": "NOT_AROLL",
+                "text": "<<NOT_AROLL: the editor marked this line 'Don't use as A-roll'. Never place, lock or export it.>>",
+            })
+            continue
 
         if cues_here:
             tokens = []

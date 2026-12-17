@@ -168,6 +168,50 @@ def test_card_menu_and_script_menu(qapp):
     assert struck.charFormat().fontStrikeOut()
 
 
+def test_ai_script_withholds_the_text_of_an_excluded_line():
+    from src.core.vo_engine import build_masked_script_payload
+    doc = _doc()
+    marks.find_item(doc.items, 1, "0:45-0:46").excluded = True
+    line = next(p for p in build_masked_script_payload(doc)["masked_paragraphs"] if p["block_id"] == 1)
+    assert line["type"] == "NOT_AROLL"
+    assert "0:45" not in line["text"] and "0:46" not in line["text"]
+
+
+def test_ai_cannot_export_an_excluded_cut_by_leaving_out_its_id(tmp_path):
+    from src.core.xml_exporter import generate_assembled_fcp_xml
+    doc = _doc()
+    bad = marks.find_item(doc.items, 1, "0:45-0:46")
+    bad.links = [LINK]
+    for other in doc.items:
+        if other is not bad:
+            other.links = []
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"x")
+    from src.core.parser import normalize_link
+    linked = {normalize_link(LINK): str(clip)}
+    seg = [{"type": "AROLL_CLIP", "matched_footage_path": str(clip), "in_frame": 45 * 30, "out_frame": 46 * 30}]
+
+    def export():
+        report = {}
+        xml = generate_assembled_fcp_xml(doc, assembly_segments=seg, linked_footage=linked, report=report)
+        return "[A-ROLL]" in xml, report.get("skipped_not_aroll")
+
+    assert export() == (True, None)
+    bad.excluded = True
+    included, skipped = export()
+    assert not included and skipped
+
+
+def test_audio_drift_measure():
+    from src.core.audio_timestamps import is_uneven, max_drift
+    step = 1024 / 48000
+    clean = [i * step for i in range(2000)]
+    assert not is_uneven(max_drift(clean))
+    holed = [t + (0.128 if i >= 900 else 0) for i, t in enumerate(clean)]
+    assert abs(max_drift(holed) - 0.128) < 0.005
+    assert is_uneven(max_drift(holed))
+
+
 def test_ai_tools_never_see_an_excluded_card():
     from src.core.vo_engine import build_masked_script_payload
     from src.core.xml_exporter import build_default_assembly_segments_from_locks, footage_report

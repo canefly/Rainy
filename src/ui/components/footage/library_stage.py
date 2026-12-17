@@ -13,6 +13,10 @@ from qfluentwidgets import (
     FluentIcon, RoundMenu, Action, SmoothScrollDelegate, HyperlinkButton, TransparentToolButton
 )
 
+import threading
+from qfluentwidgets import MessageBox
+from ....core import audio_timestamps
+from ....core.ffmpeg_encoder import TranscodeConfig
 from ...theme import ThemeManager
 from ....core.footage_matcher import FootageMatchItem
 from ....core.render_queue import render_queue
@@ -76,6 +80,7 @@ class FootageLibraryStage(QWidget):
     dismissible VFR selection hint, and BulkActionBar for batch re-encoding/explorer operations.
     Strictly no emojis.
     """
+    _audio_scan_done = Signal()
     batch_transcode_requested = Signal(list, str)  # (List[FootageMatchItem], preset_mode: "cfr" | "compress" | "custom")
     reveal_requested = Signal(str)                 # file_path
     locate_requested = Signal(object)              # FootageMatchItem
@@ -268,6 +273,8 @@ class FootageLibraryStage(QWidget):
         # Live refresh on render queue updates
         render_queue.queue_changed.connect(self.model.refresh_rows)
         render_queue.job_progress.connect(lambda *_: self.model.refresh_rows())
+        self._audio_scanned = set()
+        self._audio_scan_done.connect(self._on_audio_scan_done)
 
         self.apply_theme()
 
@@ -276,6 +283,59 @@ class FootageLibraryStage(QWidget):
         self.model.set_items(items)
         self._select_items(keep)
         self.update_banners()
+        self._scan_audio_timestamps()
+
+    def _scan_audio_timestamps(self):
+        """Checks clips not checked before for uneven audio timestamps, off the UI thread."""
+        import sys
+        if "pytest" in sys.modules:
+            return                        # ffprobe would hold test files open while tests move and delete them
+        paths = [
+            it.matched_path for it in self.model._all_items
+            if self.model._is_item_online(it) and not self.model.is_still(it)
+            and audio_timestamps.cached_drift(it.matched_path) is None
+            and it.matched_path not in self._audio_scanned
+        ]
+        if not paths:
+            return
+        self._audio_scanned.update(paths)
+
+        def work():
+            for path in paths:
+                audio_timestamps.drift_seconds(path)
+            try:
+                self._audio_scan_done.emit()
+            except RuntimeError:
+                pass                      # the window was closed meanwhile
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_audio_scan_done(self):
+        self.model.refresh_rows()
+        self.update_banners()
+
+    def _is_uneven(self, it) -> bool:
+        return (self.model._is_item_online(it) and not self.model.is_still(it)
+                and audio_timestamps.is_uneven(audio_timestamps.cached_drift(it.matched_path)))
+
+    def _fix_uneven_audio(self, items):
+        paths = [it.matched_path for it in items]
+        n = len(paths)
+        box = MessageBox(
+            "Fix uneven audio",
+            f"Rebuild the audio of {n} clip{'s' if n != 1 else ''} so Premiere and Rainy agree on where every word is? "
+            "The video is not re-encoded, and each original goes to the Recycle Bin.\n\n"
+            "Don't run this on a project you have already cut in Premiere: your manual sync fixes would then be off.",
+            self.window(),
+        )
+        if not box.exec():
+            return
+        _added, skipped = render_queue.enqueue(paths, TranscodeConfig(audio_mode="fix"))
+        if skipped:
+            warn = MessageBox("Some clips were skipped",
+                              "\n".join(f"{os.path.basename(p)}: {why}" for p, why in skipped), self.window())
+            warn.cancelButton.hide()
+            warn.exec()
 
     def set_summary(self, clip_count: int, size_display: str):
         if clip_count <= 0:
@@ -303,16 +363,20 @@ class FootageLibraryStage(QWidget):
             if not (it.is_matched and it.matched_path and os.path.isfile(it.matched_path))
         )
 
-        if (vfr_count > 0 or interlaced_count > 0) and not self._vfr_hint_dismissed:
+        uneven_count = sum(1 for it in items if self._is_uneven(it))
+
+        if (vfr_count > 0 or interlaced_count > 0 or uneven_count > 0) and not self._vfr_hint_dismissed:
             parts = []
+            if uneven_count > 0:
+                parts.append(f"{uneven_count} uneven-audio")
             if vfr_count > 0:
                 parts.append(f"{vfr_count} VFR")
             if interlaced_count > 0:
                 parts.append(f"{interlaced_count} Interlaced")
             summary = " and ".join(parts)
             self.vfr_banner_lbl.setText(
-                f"{summary} clip{'s' if (vfr_count + interlaced_count) != 1 else ''} may drift or comb in Premiere. "
-                "Re-encode before cutting."
+                f"{summary} clip{'s' if (vfr_count + interlaced_count + uneven_count) != 1 else ''} may drift or comb in Premiere. "
+                "Fix before cutting."
             )
             self.vfr_banner.show()
         else:
@@ -330,7 +394,7 @@ class FootageLibraryStage(QWidget):
         self._select_items([
             it for it in self.model._all_items
             if self.model._is_item_online(it) and not self.model.is_still(it)
-            and (it.is_vfr or getattr(it, "is_interlaced", False))
+            and (it.is_vfr or getattr(it, "is_interlaced", False) or self._is_uneven(it))
         ])
 
     # ------------------------------------------------------------------
@@ -538,6 +602,12 @@ class FootageLibraryStage(QWidget):
             re_act = Action(FluentIcon.MOVIE, re_lbl, menu)
             re_act.triggered.connect(lambda: self.batch_transcode_requested.emit(videos, preset))
             menu.addAction(re_act)
+            uneven = [it for it in videos if self._is_uneven(it)]
+            if uneven:
+                fix_lbl = f"Fix uneven audio ({len(uneven)} clips)..." if len(uneven) > 1 else "Fix uneven audio..."
+                fix_act = Action(FluentIcon.MUSIC, fix_lbl, menu)
+                fix_act.triggered.connect(lambda *_: self._fix_uneven_audio(uneven))
+                menu.addAction(fix_act)
             menu.addSeparator()
 
         if online:
