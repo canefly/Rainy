@@ -1,0 +1,5 @@
+Fixed: Fix uneven audio reported "still uneven" on long files that were in fact repaired, and flagged healthy long files as uneven. Rainy now measures exactly.
+Fixed: Updating Rainy while Claude or another AI app is connected no longer stops with "Access is denied" on knot-mcp.exe.
+Footage & Media is now resizable. Search sits in the header, the clip count and size sit in the bottom bar, and Group by folder is part of the dropdown.
+Select all is now a checkbox in the table header, and the render queue has its own full-size Queue tab.
+The uneven-audio status is no longer cut off, and the "Select flagged clips" button text is no longer squeezed.

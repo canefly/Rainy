@@ -34,12 +34,22 @@ def max_drift(pts_seconds: Iterable[float]) -> float:
     return max(abs((p - pts[0]) - step * i) for i, p in enumerate(pts))
 
 
+def max_drift_ticks(pts_ticks: Iterable[int], sample_rate: int) -> float:
+    """Same as max_drift, on the file's own integer timestamps (1 tick = 1 sample). Seconds rounded to six decimals add
+    up on a long file (a 50 minute file reads 0.05 s "uneven" with perfect audio), whole ticks do not."""
+    pts: List[int] = list(pts_ticks)
+    if len(pts) < 3 or sample_rate <= 0:
+        return 0.0
+    step = median(b - a for a, b in zip(pts, pts[1:]))
+    return max(abs((p - pts[0]) - step * i) for i, p in enumerate(pts)) / sample_rate
+
+
 def _key(path: str) -> Optional[str]:
     try:
         st = os.stat(path)
     except OSError:
         return None
-    return f"audio_drift:v1:{os.path.normcase(os.path.abspath(path))}|{st.st_size}|{int(st.st_mtime)}"
+    return f"audio_drift:v2:{os.path.normcase(os.path.abspath(path))}|{st.st_size}|{int(st.st_mtime)}"
 
 
 def _measure(path: str) -> Optional[float]:
@@ -65,16 +75,16 @@ def _measure(path: str) -> Optional[float]:
         # Only AAC on a sample-accurate clock. A millisecond clock (mkv) rounds every packet and would look uneven.
         if len(fields) < 3 or fields[0] != "aac" or fields[2] != f"1/{fields[1]}":
             return 0.0
-        packets = run("packet=pts_time")
+        packets = run("packet=pts")
         if packets is None:
             return None
         pts = []
         for line in packets.splitlines():
             try:
-                pts.append(float(line.strip().strip(",")))
+                pts.append(int(line.strip().strip(",")))
             except ValueError:
                 continue
-        return round(max_drift(sorted(pts)), 3)
+        return round(max_drift_ticks(sorted(pts), int(fields[1])), 3)
     except (OSError, subprocess.SubprocessError) as exc:
         logger.warning("Could not check audio timestamps of '%s': %s", os.path.basename(path), exc)
         return None

@@ -42,3 +42,12 @@ def test_after_check(tmp_path, monkeypatch, mode, before, after, replaced):
     assert src.read_bytes() == b"original"
     if not replaced:
         assert not (tmp_path / "clip.click_transcode.mp4").exists()
+
+
+def test_long_file_with_perfect_timestamps_is_not_reported_uneven():
+    """160k packets of exactly 1024 samples at 48 kHz: rounding the times to microseconds must not read as drift."""
+    from src.core.audio_timestamps import is_uneven, max_drift_ticks
+    ticks = [i * 1024 for i in range(160_000)]
+    assert not is_uneven(max_drift_ticks(ticks, 48000))
+    holey = ticks[:80_000] + [t + 4800 for t in ticks[80_000:]]       # a 0.1 s hole halfway
+    assert is_uneven(max_drift_ticks(holey, 48000))

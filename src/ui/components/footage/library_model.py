@@ -50,7 +50,7 @@ class FootageLibraryModel(QAbstractTableModel):
       3: Format ("H264 · 1080p · 29.97", one quiet column instead of Codec/Res/FPS)
       4: Duration
       5: Size
-      6: Flags: exceptions only (MISSING / OFFLINE / VFR / INTERLACED / job state).
+      6: Status: exceptions only (MISSING / OFFLINE / VFR / INTERLACED / job state).
          Blank when the clip is healthy and idle, so normal rows carry no noise.
     """
     selection_changed = Signal()
@@ -62,7 +62,7 @@ class FootageLibraryModel(QAbstractTableModel):
         "FORMAT",
         "DURATION",
         "SIZE",
-        "",
+        "STATUS",
     ]
     COL_CHECK, COL_NAME, COL_FOLDER, COL_FORMAT, COL_DURATION, COL_SIZE, COL_FLAGS = range(7)
 
@@ -231,7 +231,7 @@ class FootageLibraryModel(QAbstractTableModel):
                     fps_str = f"{it.frame_rate:.2f}" if it.is_vfr else f"{it.frame_rate:.3f}".rstrip("0").rstrip(".")
                 else:
                     fps_str = ""
-                format_str = "  ·  ".join(p for p in (codec_str, res_str, fps_str) if p) or "—"
+                format_str = " · ".join(p for p in (codec_str, res_str, fps_str) if p) or "—"
                 dur_str = it.duration_display or "—"
             size_str = it.file_size_display or "—"
 
@@ -322,6 +322,8 @@ class FootageLibraryModel(QAbstractTableModel):
         if orientation == Qt.Horizontal and role == Qt.DisplayRole:
             if 0 <= section < len(self.HEADERS):
                 return self.HEADERS[section]
+        if orientation == Qt.Horizontal and role == Qt.TextAlignmentRole and 0 <= section < len(self._ALIGN_BY_COL):
+            return self._ALIGN_BY_COL[section]  # header text lines up with its column's cells
         return None
 
     def flags(self, index: QModelIndex):

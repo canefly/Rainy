@@ -1,6 +1,7 @@
 import os
 from typing import Optional
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, Signal, QSize
+from PySide6.QtGui import QFontMetrics, QPainter
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame, QProgressBar, QSizePolicy
 )
@@ -31,6 +32,44 @@ _TONES = {
 }
 
 
+class ElidedLabel(QLabel):
+    """Single-line label that shows "..." instead of clipping, with the full text as tooltip."""
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(parent)
+        self._full = ""
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setMinimumWidth(0)
+        self.setText(text)
+
+    def setText(self, text: str):
+        self._full = text or ""
+        self.setToolTip(self._full)
+        super().setText("")
+        self.update()
+
+    def text(self) -> str:
+        return self._full
+
+    def minimumSizeHint(self):
+        sh = super().minimumSizeHint()
+        sh.setWidth(0)
+        return sh
+
+    def sizeHint(self):
+        sh = super().sizeHint()
+        sh.setWidth(QFontMetrics(self.font()).horizontalAdvance(self._full) + 2)
+        return sh
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setPen(self.palette().color(self.foregroundRole()))
+        p.setFont(self.font())
+        r = self.contentsRect()
+        p.drawText(r, int(Qt.AlignLeft | Qt.AlignVCenter),
+                   QFontMetrics(self.font()).elidedText(self._full, Qt.ElideRight, r.width()))
+
+
 class _DockDot(QLabel):
     """Small flat status dot (no pulse) used by every dock item so they read as one set."""
 
@@ -50,17 +89,17 @@ class _DockDot(QLabel):
 
 class QueueStrip(QFrame):
     """
-    Shared activity dock pinned to the bottom of the Footage & Media window.
-    The collapsed bar is identical on every tab: render queue, voiceover, and footage status.
-    Expanding it (caret) shows the render job list with its controls, plus a transcription summary.
+    Shared one-line status bar pinned to the bottom of the Footage & Media window.
+    Identical on every tab: render queue, voiceover and footage status, plus the library's
+    clip count / size. Clicking the render status (or the arrow) opens the Queue tab.
     Strictly no emojis.
     """
     open_transcribe_requested = Signal()
+    open_queue_requested = Signal()
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.setObjectName("RenderQueueStrip")
-        self._expanded = False
         self._vo_detail = "Voiceover not set."
         self._text_col = ThemeManager.get_palette().get("text", "#ffffff")
 
@@ -68,14 +107,11 @@ class QueueStrip(QFrame):
         self.main_layout.setContentsMargins(0, 0, 0, 0)
         self.main_layout.setSpacing(0)
 
-        # ---------------------------------------------------------------
-        # 1. Collapsed bar: three status items + caret
-        # ---------------------------------------------------------------
         self.bar = QWidget(self)
         self.bar.setObjectName("ActivityDockBar")
         self.bar.setFixedHeight(38)
-        bar_layout = QHBoxLayout(self.bar)
-        bar_layout.setContentsMargins(24, 0, 12, 0)
+        self.bar_layout = bar_layout = QHBoxLayout(self.bar)
+        bar_layout.setContentsMargins(24, 0, 18, 0)
         bar_layout.setSpacing(8)
 
         self.status_dot = _DockDot(self.bar)
@@ -83,6 +119,8 @@ class QueueStrip(QFrame):
         self.summary_lbl = QLabel("Render idle · 0 jobs", self.bar)
         self.summary_lbl.setObjectName("QueueStripSummary")
         self.summary_lbl.setTextFormat(Qt.RichText)
+        self.summary_lbl.setCursor(Qt.PointingHandCursor)
+        self.summary_lbl.mousePressEvent = lambda e: self.open_queue_requested.emit()
         bar_layout.addWidget(self.summary_lbl, 0, Qt.AlignVCenter)
 
         self.active_bar = QProgressBar(self.bar)
@@ -115,96 +153,21 @@ class QueueStrip(QFrame):
 
         bar_layout.addStretch(1)
 
-        self.expand_btn = TransparentToolButton(FluentIcon.UP, self.bar)
+        # Library clip count and size on disk (right side; drops out first when the window is narrow)
+        self.disk_lbl = QLabel("", self.bar)
+        self.disk_lbl.setObjectName("DockDiskLabel")
+        bar_layout.addWidget(self.disk_lbl, 0, Qt.AlignVCenter)
+        self._disk_text = ""
+
+        self.expand_btn = TransparentToolButton(FluentIcon.RIGHT_ARROW, self.bar)
         self.expand_btn.setFixedSize(28, 28)
-        self.expand_btn.setToolTip("Show activity")
-        self.expand_btn.clicked.connect(self.toggle_expanded)
+        self.expand_btn.setIconSize(QSize(12, 12))
+        self.expand_btn.setToolTip("Open render queue")
+        self.expand_btn.clicked.connect(self.open_queue_requested.emit)
         bar_layout.addWidget(self.expand_btn, 0, Qt.AlignVCenter)
 
         self.main_layout.addWidget(self.bar)
 
-        # ---------------------------------------------------------------
-        # 2. Expanded panel: render queue (left) | transcription (right)
-        # ---------------------------------------------------------------
-        self.drawer = QFrame(self)
-        self.drawer.setObjectName("ActivityDockDrawer")
-        drawer_layout = QHBoxLayout(self.drawer)
-        drawer_layout.setContentsMargins(0, 0, 0, 0)
-        drawer_layout.setSpacing(0)
-
-        # Left: render queue
-        self.render_col = QWidget(self.drawer)
-        rc = QVBoxLayout(self.render_col)
-        rc.setContentsMargins(24, 12, 16, 12)
-        rc.setSpacing(8)
-
-        rc_head = QHBoxLayout()
-        rc_head.setContentsMargins(0, 0, 0, 0)
-        rc_head.setSpacing(8)
-        self.render_title = QLabel("RENDER QUEUE", self.render_col)
-        rc_head.addWidget(self.render_title, 1, Qt.AlignVCenter)
-
-        self.pause_cb = CheckBox("Pause after current", self.render_col)
-        self.pause_cb.setChecked(render_queue.pause_after_current)
-        self.pause_cb.stateChanged.connect(
-            lambda st: render_queue.set_pause_after_current(st == Qt.Checked.value or st == True)
-        )
-        rc_head.addWidget(self.pause_cb, 0, Qt.AlignVCenter)
-
-        self.retry_failed_btn = HyperlinkButton("", "Retry failed", self.render_col)
-        self.retry_failed_btn.setFixedHeight(26)
-        self.retry_failed_btn.clicked.connect(render_queue.retry_all_failed)
-        self.retry_failed_btn.hide()
-        rc_head.addWidget(self.retry_failed_btn, 0, Qt.AlignVCenter)
-
-        self.clear_btn = HyperlinkButton("", "Clear finished", self.render_col)
-        self.clear_btn.setFixedHeight(26)
-        self.clear_btn.clicked.connect(render_queue.clear_finished)
-        rc_head.addWidget(self.clear_btn, 0, Qt.AlignVCenter)
-        rc.addLayout(rc_head)
-
-        self.scroll = SmoothScrollArea(self.render_col)
-        self.scroll.setWidgetResizable(True)
-        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.scroll.setFixedHeight(120)
-        self.scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
-
-        self.jobs_container = QWidget(self.scroll)
-        self.jobs_container.setStyleSheet("background: transparent;")
-        self.jobs_layout = QVBoxLayout(self.jobs_container)
-        self.jobs_layout.setContentsMargins(0, 0, 4, 0)
-        self.jobs_layout.setSpacing(0)
-        self.jobs_layout.addStretch(1)
-
-        self.scroll.setWidget(self.jobs_container)
-        rc.addWidget(self.scroll)
-        drawer_layout.addWidget(self.render_col, 3)
-
-        self.drawer_split = QFrame(self.drawer)
-        self.drawer_split.setFixedWidth(1)
-        drawer_layout.addWidget(self.drawer_split)
-
-        # Right: transcription summary
-        self.vo_col = QWidget(self.drawer)
-        vc = QVBoxLayout(self.vo_col)
-        vc.setContentsMargins(16, 12, 24, 12)
-        vc.setSpacing(8)
-        self.vo_title = QLabel("TRANSCRIPTION", self.vo_col)
-        vc.addWidget(self.vo_title)
-        self.vo_detail_lbl = QLabel(self._vo_detail, self.vo_col)
-        self.vo_detail_lbl.setWordWrap(True)
-        vc.addWidget(self.vo_detail_lbl)
-        self.open_vo_btn = HyperlinkButton("", "Open Transcribe", self.vo_col)
-        self.open_vo_btn.setFixedHeight(26)
-        self.open_vo_btn.clicked.connect(self.open_transcribe_requested.emit)
-        vc.addWidget(self.open_vo_btn, 0, Qt.AlignLeft)
-        vc.addStretch(1)
-        drawer_layout.addWidget(self.vo_col, 2)
-
-        self.drawer.hide()
-        self.main_layout.addWidget(self.drawer)
-
-        # Wire live RenderQueue signals
         render_queue.queue_changed.connect(self.refresh)
         render_queue.job_progress.connect(self._on_live_progress)
 
@@ -233,31 +196,36 @@ class QueueStrip(QFrame):
                 "busy": f"Transcribing ({state.replace('transcribing', '').strip()}).",
                 "bad": "The last transcription failed. Open Transcribe to see the log.",
             }.get(tone, "No voiceover audio added yet.")
-        self.vo_detail_lbl.setText(self._vo_detail)
+        self.vo_lbl.setToolTip(f"{self._vo_detail}\nClick to open Transcribe.")
 
     def set_footage_status(self, name: str, state: str, tone: str = "idle"):
         self.footage_dot.set_tone(tone)
         self.footage_lbl.setText(self._item_html(name, state))
 
-    # ------------------------------------------------------------------
-    # Expand / collapse
-    # ------------------------------------------------------------------
-    def toggle_expanded(self):
-        self.set_expanded(not self._expanded)
+    def set_disk_summary(self, text: str):
+        self._disk_text = text or ""
+        self.disk_lbl.setText(self._disk_text)
+        self._fit_disk_label()
 
-    def set_expanded(self, expanded: bool):
-        self._expanded = expanded
-        self.drawer.setVisible(expanded)
-        self.expand_btn.setIcon(FluentIcon.DOWN if expanded else FluentIcon.UP)
-        self.expand_btn.setToolTip("Hide activity" if expanded else "Show activity")
+    def _fit_disk_label(self):
+        if not self._disk_text:
+            self.disk_lbl.hide()
+            return
+        self.disk_lbl.hide()
+        m = self.bar_layout.contentsMargins()
+        need = (self.bar_layout.sizeHint().width()
+                + self.disk_lbl.sizeHint().width() + self.bar_layout.spacing() + 24)
+        self.disk_lbl.setVisible(need <= self.width() or self.width() <= 0)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._fit_disk_label()
 
     # ------------------------------------------------------------------
-    # Render queue summary + job rows
+    # Render queue summary
     # ------------------------------------------------------------------
     def _on_live_progress(self, job: RenderJob, pct: float, status_text: str):
         self._update_summary_text()
-        if self._expanded:
-            self._update_running_row_widgets(job)
 
     def _update_summary_text(self):
         counts = render_queue.get_summary_counts()
@@ -266,13 +234,6 @@ class QueueStrip(QFrame):
         done = counts["done"]
         queued = counts["queued"]
         failed = counts["failed"]
-
-        self.pause_cb.blockSignals(True)
-        self.pause_cb.setChecked(render_queue.pause_after_current)
-        self.pause_cb.blockSignals(False)
-
-        self.retry_failed_btn.setVisible(failed > 0)
-        self.clear_btn.setEnabled((done + failed) > 0 or any(j.status == "CANCELLED" for j in render_queue.jobs))
 
         if running_job:
             idx_num = done + 1
@@ -283,14 +244,14 @@ class QueueStrip(QFrame):
                 f"Render {self._state(f'{running_job.progress:.0f}%')} · {idx_num} of {active_total}{tail}"
             )
             fn = os.path.basename(running_job.source_path)
-            self.summary_lbl.setToolTip(f"Rendering {fn}")
+            self.summary_lbl.setToolTip(f"Rendering {fn}. Click to open the queue.")
             self.active_bar.setValue(int(round(running_job.progress)))
             self.active_bar.show()
             self.status_dot.set_tone("busy")
         elif queued > 0:
             state_tag = "paused" if render_queue.pause_after_current else "queued"
             self.summary_lbl.setText(f"Render {self._state(state_tag)} · {queued} waiting")
-            self.summary_lbl.setToolTip("")
+            self.summary_lbl.setToolTip("Click to open the queue.")
             self.active_bar.hide()
             self.status_dot.set_tone("warn")
         elif total > 0:
@@ -298,16 +259,114 @@ class QueueStrip(QFrame):
             if failed > 0:
                 msg += f", {failed} failed"
             self.summary_lbl.setText(msg)
-            self.summary_lbl.setToolTip("")
+            self.summary_lbl.setToolTip("Click to open the queue.")
             self.active_bar.hide()
             self.status_dot.set_tone("warn" if failed > 0 else "ok")
         else:
             self.summary_lbl.setText(f"Render {self._state('idle')} · 0 jobs")
-            self.summary_lbl.setToolTip("")
+            self.summary_lbl.setToolTip("Click to open the queue.")
             self.active_bar.hide()
             self.status_dot.set_tone("idle")
+        self._fit_disk_label()
 
-    def _update_running_row_widgets(self, job: RenderJob):
+    def refresh(self):
+        self._update_summary_text()
+
+    def apply_theme(self):
+        pal = ThemeManager.get_palette()
+        surface = pal.get("surface", "#18181b")
+        text_col = pal.get("text", "#ffffff")
+        muted = pal.get("muted", "#94a3b8")
+        line_col = "rgba(255, 255, 255, 0.07)" if pal.get("is_dark", True) else "rgba(0, 0, 0, 0.08)"
+
+        # Flat band across the card's bottom edge: top hairline only, no rounded box
+        self.setStyleSheet(f"""
+            QFrame#RenderQueueStrip {{
+                background-color: {surface};
+                border: none;
+                border-top: 1px solid {line_col};
+                border-bottom-left-radius: 10px;
+                border-bottom-right-radius: 10px;
+            }}
+        """)
+        item_css = f"color: {muted}; font-size: 12px; border: none; background: transparent;"
+        self._text_col = text_col
+        for lbl in (self.summary_lbl, self.vo_lbl, self.footage_lbl, self.disk_lbl):
+            lbl.setStyleSheet(item_css)
+        self.active_bar.setStyleSheet("""
+            QProgressBar {
+                background-color: rgba(255, 255, 255, 0.08);
+                border: none;
+                border-radius: 2px;
+            }
+            QProgressBar::chunk {
+                background-color: #60a5fa;
+                border-radius: 2px;
+            }
+        """)
+        self._update_summary_text()
+
+
+class RenderQueuePanel(QWidget):
+    """
+    The Queue tab: the whole render job list at full size.
+    A job's error is shown in full on a second line under its name.
+    Strictly no emojis.
+    """
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(8)
+
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.setSpacing(8)
+        self.title_lbl = QLabel("Render queue", self)
+        self.title_lbl.setObjectName("RenderQueueTitle")
+        head.addWidget(self.title_lbl, 1, Qt.AlignVCenter)
+
+        self.pause_cb = CheckBox("Pause after current", self)
+        self.pause_cb.setChecked(render_queue.pause_after_current)
+        self.pause_cb.stateChanged.connect(
+            lambda st: render_queue.set_pause_after_current(st == Qt.Checked.value or st == True)
+        )
+        head.addWidget(self.pause_cb, 0, Qt.AlignVCenter)
+
+        self.retry_failed_btn = HyperlinkButton("", "Retry failed", self)
+        self.retry_failed_btn.setFixedHeight(26)
+        self.retry_failed_btn.clicked.connect(render_queue.retry_all_failed)
+        self.retry_failed_btn.hide()
+        head.addWidget(self.retry_failed_btn, 0, Qt.AlignVCenter)
+
+        self.clear_btn = HyperlinkButton("", "Clear finished", self)
+        self.clear_btn.setFixedHeight(26)
+        self.clear_btn.clicked.connect(render_queue.clear_finished)
+        head.addWidget(self.clear_btn, 0, Qt.AlignVCenter)
+        root.addLayout(head)
+
+        self.scroll = SmoothScrollArea(self)
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
+
+        self.jobs_container = QWidget(self.scroll)
+        self.jobs_container.setStyleSheet("background: transparent;")
+        self.jobs_layout = QVBoxLayout(self.jobs_container)
+        self.jobs_layout.setContentsMargins(0, 0, 8, 0)
+        self.jobs_layout.setSpacing(0)
+        self.jobs_layout.addStretch(1)
+        self.scroll.setWidget(self.jobs_container)
+        root.addWidget(self.scroll, 1)
+
+        render_queue.queue_changed.connect(self.refresh)
+        render_queue.job_progress.connect(self._on_live_progress)
+        self.apply_theme()
+        self.refresh()
+
+    def _on_live_progress(self, job: RenderJob, pct: float, status_text: str):
         for i in range(self.jobs_layout.count()):
             w = self.jobs_layout.itemAt(i).widget()
             if w and w.property("job_id") == job.id:
@@ -323,13 +382,21 @@ class QueueStrip(QFrame):
                     stat.setText(txt)
 
     def refresh(self):
-        self._update_summary_text()
+        counts = render_queue.get_summary_counts()
+        self.pause_cb.blockSignals(True)
+        self.pause_cb.setChecked(render_queue.pause_after_current)
+        self.pause_cb.blockSignals(False)
+        self.retry_failed_btn.setVisible(counts["failed"] > 0)
+        self.clear_btn.setEnabled(
+            (counts["done"] + counts["failed"]) > 0 or any(j.status == "CANCELLED" for j in render_queue.jobs)
+        )
         self._rebuild_job_rows()
 
     def _rebuild_job_rows(self):
         while self.jobs_layout.count() > 1:
             it = self.jobs_layout.takeAt(0)
             if it.widget():
+                it.widget().hide()  # deleteLater alone leaves it painted until the event loop runs
                 it.widget().deleteLater()
 
         pal = ThemeManager.get_palette()
@@ -338,17 +405,26 @@ class QueueStrip(QFrame):
         line_col = "rgba(255, 255, 255, 0.06)" if pal.get("is_dark", True) else "rgba(0, 0, 0, 0.07)"
 
         if not render_queue.jobs:
-            empty_lbl = QLabel("No jobs. Select clips in Library and re-encode them to queue a job.", self.jobs_container)
+            empty_lbl = QLabel(
+                "Nothing in the queue. Select clips in Library and re-encode them to add a job.", self.jobs_container
+            )
             empty_lbl.setWordWrap(True)
-            empty_lbl.setStyleSheet(f"color: {muted_col}; font-size: 12px; padding: 4px 0px;")
+            empty_lbl.setStyleSheet(f"color: {muted_col}; font-size: 12px; padding: 12px 0px;")
             self.jobs_layout.insertWidget(0, empty_lbl)
             return
 
+        badge_colors = {
+            "RUNNING": ("rgba(96, 165, 250, 0.14)", "#60a5fa"),
+            "QUEUED": ("rgba(148, 163, 184, 0.14)", "#cbd5e1"),
+            "DONE": ("rgba(52, 211, 153, 0.12)", "#34d399"),
+            "FAILED": ("rgba(248, 113, 113, 0.14)", "#f87171"),
+            "INTERRUPTED": ("rgba(251, 191, 36, 0.14)", "#fbbf24"),
+            "CANCELLED": ("rgba(148, 163, 184, 0.10)", "#94a3b8"),
+        }
         for job in render_queue.jobs:
             row = QFrame(self.jobs_container)
             row.setObjectName("DockJobRow")
             row.setProperty("job_id", job.id)
-            row.setFixedHeight(30)
             row.setStyleSheet(f"""
                 QFrame#DockJobRow {{
                     background-color: transparent;
@@ -356,22 +432,17 @@ class QueueStrip(QFrame):
                     border-bottom: 1px solid {line_col};
                 }}
             """)
-            rl = QHBoxLayout(row)
+            col = QVBoxLayout(row)
+            col.setContentsMargins(0, 6, 0, 6)
+            col.setSpacing(2)
+            rl = QHBoxLayout()
             rl.setContentsMargins(0, 0, 0, 0)
             rl.setSpacing(8)
+            col.addLayout(rl)
 
-            # Status chip
             badge = QLabel(job.status, row)
-            badge.setFixedHeight(18)
+            badge.setFixedSize(84, 18)  # same width for every state so names line up
             badge.setAlignment(Qt.AlignCenter)
-            badge_colors = {
-                "RUNNING": ("rgba(96, 165, 250, 0.14)", "#60a5fa"),
-                "QUEUED": ("rgba(148, 163, 184, 0.14)", "#cbd5e1"),
-                "DONE": ("rgba(52, 211, 153, 0.12)", "#34d399"),
-                "FAILED": ("rgba(248, 113, 113, 0.14)", "#f87171"),
-                "INTERRUPTED": ("rgba(251, 191, 36, 0.14)", "#fbbf24"),
-                "CANCELLED": ("rgba(148, 163, 184, 0.10)", "#94a3b8"),
-            }
             bg_c, fg_c = badge_colors.get(job.status, ("rgba(148, 163, 184, 0.14)", "#94a3b8"))
             badge.setStyleSheet(
                 f"background-color: {bg_c}; color: {fg_c}; border-radius: 4px; font-size: 10px;"
@@ -380,11 +451,10 @@ class QueueStrip(QFrame):
             rl.addWidget(badge, 0, Qt.AlignVCenter)
 
             fn = os.path.basename(job.source_path)
-            name_lbl = QLabel(fn, row)
+            name_lbl = ElidedLabel(fn, row)
             name_lbl.setToolTip(f"{job.source_path}\nCRF {job.config.crf} · Encoder: {job.config.encoder}")
             name_lbl.setStyleSheet(f"color: {text_col}; font-size: 12px; border: none; background: transparent;")
-            name_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-            rl.addWidget(name_lbl, 1)
+            rl.addWidget(name_lbl, 1, Qt.AlignVCenter)
 
             if job.status == "RUNNING":
                 bar = QProgressBar(row)
@@ -403,6 +473,7 @@ class QueueStrip(QFrame):
             stat_lbl = QLabel(row)
             stat_lbl.setObjectName("JobRowStat")
             stat_lbl.setStyleSheet(f"color: {muted_col}; font-size: 11px; border: none; background: transparent;")
+            stat_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             if job.status == "RUNNING":
                 eta = _format_eta(job.eta_seconds)
                 stat_lbl.setText(f"{job.progress:.0f}% · {job.speed:.1f}x" + (f" · {eta}" if eta else ""))
@@ -411,16 +482,18 @@ class QueueStrip(QFrame):
                 sz_a = format_bytes_display(job.size_after) if job.size_after > 0 else ""
                 stat_lbl.setText(f"{sz_b} → {sz_a}" if (sz_b and sz_a) else "Complete")
             elif job.status in ("FAILED", "INTERRUPTED"):
-                stat_lbl.setText((job.error_msg or "Failed")[:38])
-                stat_lbl.setToolTip(job.error_msg)
+                stat_lbl.setText("")
             else:
                 sz_b = format_bytes_display(job.size_before) if job.size_before > 0 else ""
                 stat_lbl.setText(f"CRF {job.config.crf}" + (f" · {sz_b}" if sz_b else ""))
-            rl.addWidget(stat_lbl, 0, Qt.AlignVCenter)
+            if stat_lbl.text():
+                rl.addWidget(stat_lbl, 0, Qt.AlignVCenter)
+            else:
+                stat_lbl.deleteLater()
 
             def _btn(icon, tip, slot):
                 b = TransparentToolButton(icon, row)
-                b.setFixedSize(24, 24)
+                b.setFixedSize(26, 26)
                 b.setToolTip(tip)
                 b.clicked.connect(slot)
                 rl.addWidget(b, 0, Qt.AlignVCenter)
@@ -435,50 +508,28 @@ class QueueStrip(QFrame):
             else:
                 _btn(FluentIcon.DELETE, "Remove from list", lambda _=False, jid=job.id: render_queue.remove_job(jid))
 
+            if job.status in ("FAILED", "INTERRUPTED") and job.error_msg:
+                # Full message, wrapped, under the name (indented past the status chip)
+                err = QLabel(job.error_msg.strip(), row)
+                err.setWordWrap(True)
+                err.setTextInteractionFlags(Qt.TextSelectableByMouse)
+                err.setStyleSheet(
+                    "color: #f0a3a3; font-size: 11px; border: none; background: transparent;"
+                    if job.status == "FAILED" else
+                    "color: #e5c067; font-size: 11px; border: none; background: transparent;"
+                )
+                wrap = QHBoxLayout()
+                wrap.setContentsMargins(92, 0, 34, 0)
+                wrap.addWidget(err, 1)
+                col.addLayout(wrap)
+
             self.jobs_layout.insertWidget(self.jobs_layout.count() - 1, row)
 
     def apply_theme(self):
         pal = ThemeManager.get_palette()
-        surface = pal.get("surface", "#18181b")
-        text_col = pal.get("text", "#ffffff")
         muted = pal.get("muted", "#94a3b8")
-        line_col = "rgba(255, 255, 255, 0.07)" if pal.get("is_dark", True) else "rgba(0, 0, 0, 0.08)"
-
-        # Flat band across the card's bottom edge: top hairline only, no rounded box
-        self.setStyleSheet(f"""
-            QFrame#RenderQueueStrip {{
-                background-color: {surface};
-                border: none;
-                border-top: 1px solid {line_col};
-                border-bottom-left-radius: 10px;
-                border-bottom-right-radius: 10px;
-            }}
-            QFrame#ActivityDockDrawer {{
-                background-color: transparent;
-                border: none;
-                border-top: 1px solid {line_col};
-            }}
-        """)
-        self.drawer_split.setStyleSheet(f"background-color: {line_col}; border: none;")
-        item_css = f"color: {muted}; font-size: 12px; border: none; background: transparent;"
-        self._text_col = text_col
-        for lbl in (self.summary_lbl, self.vo_lbl, self.footage_lbl):
-            lbl.setStyleSheet(item_css)
-        title_css = (
-            f"color: {muted}; font-size: 10.5px; font-weight: 600; letter-spacing: 0.5px;"
-            " border: none; background: transparent;"
+        text_col = pal.get("text", "#ffffff")
+        self.title_lbl.setStyleSheet(
+            f"color: {text_col}; font-size: 13px; font-weight: 600; border: none; background: transparent;"
         )
-        self.render_title.setStyleSheet(title_css)
-        self.vo_title.setStyleSheet(title_css)
-        self.vo_detail_lbl.setStyleSheet(f"color: {muted}; font-size: 12px; border: none; background: transparent;")
-        self.active_bar.setStyleSheet("""
-            QProgressBar {
-                background-color: rgba(255, 255, 255, 0.08);
-                border: none;
-                border-radius: 2px;
-            }
-            QProgressBar::chunk {
-                background-color: #60a5fa;
-                border-radius: 2px;
-            }
-        """)
+        self._rebuild_job_rows()

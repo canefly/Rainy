@@ -1,8 +1,8 @@
 import os
 import webbrowser
 from typing import List, Optional
-from PySide6.QtCore import Qt, Signal, QUrl, QSize, QEvent, QItemSelection, QItemSelectionModel, QPointF, QRectF
-from PySide6.QtGui import QDesktopServices, QColor, QPainter, QPen
+from PySide6.QtCore import Qt, QTimer, Signal, QUrl, QSize, QEvent, QItemSelection, QItemSelectionModel, QPointF, QRectF
+from PySide6.QtGui import QDesktopServices, QColor, QPainter, QPen, QFontMetrics
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame, QTableView,
     QHeaderView, QAbstractItemView, QSizePolicy, QApplication, QStyle,
@@ -23,6 +23,7 @@ from ....core.render_queue import render_queue
 from ..widgets import safe_copy_to_clipboard, GpuSmoothScroller, MiddleClickAutoScroller
 from .library_model import FootageLibraryModel
 from .action_bar import BulkActionBar
+from .queue_strip import ElidedLabel
 
 
 class LibraryCheckDelegate(QStyledItemDelegate):
@@ -52,25 +53,75 @@ class LibraryCheckDelegate(QStyledItemDelegate):
         style = opt.widget.style() if opt.widget else QApplication.style()
         style.drawControl(QStyle.CE_ItemViewItem, opt, painter, opt.widget)  # row background and hairline
 
-        box = QRectF(0, 0, self.BOX, self.BOX)
-        box.moveCenter(QRectF(opt.rect).center())
-        painter.save()
-        painter.setRenderHint(QPainter.Antialiasing)
-        if checked:
-            painter.setPen(Qt.NoPen)
-            painter.setBrush(self.fill)
-            painter.drawRoundedRect(box, 4, 4)
-            pen = QPen(self.tick, 2)
-            pen.setCapStyle(Qt.RoundCap)
-            pen.setJoinStyle(Qt.RoundJoin)
-            painter.setPen(pen)
-            x, y = box.x(), box.y()
+        draw_check_box(painter, QRectF(opt.rect), self.fill, self.tick, self.outline,
+                       2 if checked else 0)
+
+
+def draw_check_box(painter, rect: QRectF, fill, tick, outline, state: int, size: int = 16):
+    """Accent box (state 2 = ticked, 1 = partial dash, 0 = empty outline) centred in `rect`."""
+    box = QRectF(0, 0, size, size)
+    box.moveCenter(rect.center())
+    painter.save()
+    painter.setRenderHint(QPainter.Antialiasing)
+    if state:
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(fill)
+        painter.drawRoundedRect(box, 4, 4)
+        pen = QPen(tick, 2)
+        pen.setCapStyle(Qt.RoundCap)
+        pen.setJoinStyle(Qt.RoundJoin)
+        painter.setPen(pen)
+        x, y = box.x(), box.y()
+        if state == 2:
             painter.drawPolyline([QPointF(x + 3.6, y + 8.4), QPointF(x + 6.6, y + 11.4), QPointF(x + 12.4, y + 4.9)])
         else:
-            painter.setPen(QPen(self.outline, 1.2))
-            painter.setBrush(Qt.NoBrush)
-            painter.drawRoundedRect(box.adjusted(0.6, 0.6, -0.6, -0.6), 4, 4)
-        painter.restore()
+            painter.drawLine(QPointF(x + 4, y + 8), QPointF(x + 12, y + 8))
+    else:
+        painter.setPen(QPen(outline, 1.2))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRoundedRect(box.adjusted(0.6, 0.6, -0.6, -0.6), 4, 4)
+    painter.restore()
+
+
+class CheckHeaderView(QHeaderView):
+    """Horizontal header whose first column is a select-all checkbox (none / some / all)."""
+    toggle_all_requested = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(Qt.Horizontal, parent)
+        self._state = 0
+        self._colors = (QColor("#4391E0"), QColor("#ffffff"), QColor(255, 255, 255, 140))
+        self.setSectionsClickable(True)
+
+    def set_colors(self, accent: str, is_dark: bool):
+        fill = QColor(accent)
+        tick = QColor("#16181d" if fill.lightnessF() > 0.7 else "#ffffff")
+        outline = QColor(255, 255, 255, 140) if is_dark else QColor(0, 0, 0, 120)
+        self._colors = (fill, tick, outline)
+        self.viewport().update()
+
+    def set_state(self, state: int):
+        if state != self._state:
+            self._state = state
+            self.viewport().update()
+
+    def paintSection(self, painter, rect, logicalIndex):
+        super().paintSection(painter, rect, logicalIndex)
+        if logicalIndex == 0:
+            draw_check_box(painter, QRectF(rect), *self._colors, self._state)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton and self.logicalIndexAt(e.position().toPoint()) == 0:
+            self.toggle_all_requested.emit()
+            e.accept()
+            return
+        super().mousePressEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if self.logicalIndexAt(e.position().toPoint()) == 0:
+            e.accept()
+            return
+        super().mouseReleaseEvent(e)
 
 
 class FootageLibraryStage(QWidget):
@@ -94,17 +145,12 @@ class FootageLibraryStage(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(12)
+        layout.setSpacing(8)
 
-        # 1. Toolbar: filter, search, group-by, select all (same shape as the Relink toolbar)
-        self.toolbar_widget = QWidget(self)
-        self.toolbar_widget.setFixedHeight(32)
-        self.toolbar_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        toolbar = QHBoxLayout(self.toolbar_widget)
-        toolbar.setContentsMargins(0, 0, 0, 0)
-        toolbar.setSpacing(8)
-
-        self.filter_combo = ComboBox(self.toolbar_widget)
+        # 1. Filter / sort and search live in the window's header row (the dialog adopts them via
+        #    header_widgets()), so the page itself starts with the data. "By Folder" is a view
+        #    mode of the same dropdown, like "Largest First".
+        self.filter_combo = ComboBox(self)
         self.filter_combo.addItems([
             "All Clips",
             "VFR Warning Only",
@@ -113,51 +159,32 @@ class FootageLibraryStage(QWidget):
             "Largest First",
             "Video Only",
             "Photos Only",
+            "Grouped by Folder",
         ])
         self.filter_combo.setFixedWidth(160)
         self.filter_combo.setFixedHeight(32)
+        self.filter_combo.setToolTip("Filter and sort the list")
         self.filter_combo.currentIndexChanged.connect(self._apply_filters)
-        toolbar.addWidget(self.filter_combo, 0, Qt.AlignVCenter)
 
-        self.search_edit = SearchLineEdit(self.toolbar_widget)
-        self.search_edit.setPlaceholderText("Search filename, folder or script title")
+        self.search_edit = SearchLineEdit(self)
+        self.search_edit.setPlaceholderText("Search clips")
+        self.search_edit.setToolTip("Search filename, folder or script title")
         self.search_edit.setFixedHeight(32)
         self.search_edit.textChanged.connect(self._apply_filters)
-        toolbar.addWidget(self.search_edit, 1, Qt.AlignVCenter)
 
-        self.group_folder_cb = CheckBox("Group by folder", self.toolbar_widget)
-        self.group_folder_cb.stateChanged.connect(self._apply_filters)
-        toolbar.addWidget(self.group_folder_cb, 0, Qt.AlignVCenter)
+        # Clip count + size on disk: shown in the window's footer (set_summary feeds it)
+        self.summary_text = "No clips linked yet"
 
-        self.select_all_cb = CheckBox("Select all", self.toolbar_widget)
-        self.select_all_cb.stateChanged.connect(self._on_select_all_toggled)
-        toolbar.addWidget(self.select_all_cb, 0, Qt.AlignVCenter)
-
-        layout.addWidget(self.toolbar_widget, 0)
-
-        # 2. Summary line: clip count + size on disk (details live inside the tab, not on it)
-        self.summary_row = QWidget(self)
-        self.summary_row.setFixedHeight(20)
-        sr = QHBoxLayout(self.summary_row)
-        sr.setContentsMargins(0, 0, 0, 0)
-        sr.setSpacing(8)
-        self.summary_dot = QLabel(self.summary_row)
-        self.summary_dot.setFixedSize(7, 7)
-        sr.addWidget(self.summary_dot, 0, Qt.AlignVCenter)
-        self.summary_lbl = QLabel("No clips linked yet", self.summary_row)
-        sr.addWidget(self.summary_lbl, 1, Qt.AlignVCenter)
-        layout.addWidget(self.summary_row, 0)
-
-        # Dismissible VFR / interlaced notice (Fixed height so it never stretches vertically)
+        # Dismissible VFR / interlaced / uneven-audio notice
         self.vfr_banner = QFrame(self)
         self.vfr_banner.setObjectName("LibraryVfrBanner")
-        self.vfr_banner.setFixedHeight(32)
+        self.vfr_banner.setFixedHeight(34)
         self.vfr_banner.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         vb_layout = QHBoxLayout(self.vfr_banner)
         vb_layout.setContentsMargins(12, 0, 4, 0)
         vb_layout.setSpacing(8)
 
-        self.vfr_banner_lbl = QLabel("0 clips are VFR", self.vfr_banner)
+        self.vfr_banner_lbl = ElidedLabel("0 clips are VFR", self.vfr_banner)
         vb_layout.addWidget(self.vfr_banner_lbl, 1, Qt.AlignVCenter)
 
         self.select_vfr_btn = HyperlinkButton("", "Select flagged clips", self.vfr_banner)
@@ -166,7 +193,7 @@ class FootageLibraryStage(QWidget):
         vb_layout.addWidget(self.select_vfr_btn, 0, Qt.AlignVCenter)
 
         self.dismiss_vfr_btn = TransparentToolButton(FluentIcon.CLOSE, self.vfr_banner)
-        self.dismiss_vfr_btn.setFixedSize(24, 24)
+        self.dismiss_vfr_btn.setFixedSize(26, 26)
         self.dismiss_vfr_btn.setIconSize(QSize(10, 10))
         self.dismiss_vfr_btn.setToolTip("Dismiss")
         self.dismiss_vfr_btn.clicked.connect(self._on_dismiss_vfr_hint)
@@ -178,13 +205,13 @@ class FootageLibraryStage(QWidget):
         # Offline / missing notice (Fixed height so it never stretches vertically)
         self.offline_banner = QFrame(self)
         self.offline_banner.setObjectName("LibraryOfflineBanner")
-        self.offline_banner.setFixedHeight(32)
+        self.offline_banner.setFixedHeight(34)
         self.offline_banner.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         ob_layout = QHBoxLayout(self.offline_banner)
         ob_layout.setContentsMargins(12, 0, 4, 0)
         ob_layout.setSpacing(8)
 
-        self.offline_banner_lbl = QLabel("All media files are active and verified on disk.", self.offline_banner)
+        self.offline_banner_lbl = ElidedLabel("All media files are active and verified on disk.", self.offline_banner)
         ob_layout.addWidget(self.offline_banner_lbl, 1, Qt.AlignVCenter)
 
         self.back_relink_btn = HyperlinkButton("", "Fix in Relink", self.offline_banner)
@@ -195,8 +222,7 @@ class FootageLibraryStage(QWidget):
         self.offline_banner.hide()
         layout.addWidget(self.offline_banner, 0)
 
-
-        # 4. Contextual Bulk Action Bar (Appears when >=1 items are selected)
+        # Contextual bulk action bar: only in the layout while something is selected (Appears when >=1 items are selected)
         self.action_bar = BulkActionBar(self)
         self.action_bar.reencode_requested.connect(self._trigger_reencode)
         self.action_bar.reveal_requested.connect(self._on_bulk_reveal)
@@ -214,6 +240,9 @@ class FootageLibraryStage(QWidget):
         self.table.setModel(self.model)
         self.check_delegate = LibraryCheckDelegate(self.table)
         self.table.setItemDelegateForColumn(FootageLibraryModel.COL_CHECK, self.check_delegate)
+        self.check_header = CheckHeaderView(self.table)
+        self.check_header.toggle_all_requested.connect(self._on_header_toggle_all)
+        self.table.setHorizontalHeader(self.check_header)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.table.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
@@ -225,7 +254,7 @@ class FootageLibraryStage(QWidget):
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(34)
         self.table.verticalHeader().setSectionResizeMode(QHeaderView.Fixed)
-        self.table.setMinimumHeight(160)
+        self.table.setMinimumHeight(120)
         self.table.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._on_table_context_menu)
@@ -248,20 +277,26 @@ class FootageLibraryStage(QWidget):
         self.smooth_scroller.enable_smooth_wheel = True
         self.middle_scroller = MiddleClickAutoScroller(self.table, self)
 
-        hdr = self.table.horizontalHeader()
+        hdr = self.check_header
         hdr.setHighlightSections(False)
         hdr.setStretchLastSection(False)
         hdr.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         hdr.setFixedHeight(30)
+        hdr.setMinimumSectionSize(30)
         M = FootageLibraryModel
+        # Name takes whatever is left; the others are as wide as their content needs
+        # (status is measured from its text in _fit_status_column so it is never cut off).
         widths = {
-            M.COL_CHECK: 34, M.COL_FOLDER: 100, M.COL_FORMAT: 188,
+            M.COL_CHECK: 36, M.COL_FOLDER: 100, M.COL_FORMAT: 156,
             M.COL_DURATION: 76, M.COL_SIZE: 84, M.COL_FLAGS: 96,
         }
         for col, w in widths.items():
             hdr.setSectionResizeMode(col, QHeaderView.Fixed)
             self.table.setColumnWidth(col, w)
         hdr.setSectionResizeMode(M.COL_NAME, QHeaderView.Stretch)
+        self.model.modelReset.connect(self._fit_status_column)
+        self.model.dataChanged.connect(lambda *_: self._fit_status_column())
+        self.table.installEventFilter(self)
 
         # Row selection is the single source of truth; checkboxes mirror it.
         self.table.selectionModel().selectionChanged.connect(self._on_table_selection_changed)
@@ -338,13 +373,15 @@ class FootageLibraryStage(QWidget):
             warn.exec()
 
     def set_summary(self, clip_count: int, size_display: str):
+        """Stores the one-line clip count / size text; the window shows it in its footer."""
         if clip_count <= 0:
-            self.summary_lbl.setText("No clips linked yet. Link footage in Relink first.")
-            tone = "#6f737b"
+            self.summary_text = "No clips linked yet"
         else:
-            self.summary_lbl.setText(f"{clip_count} clip{'s' if clip_count != 1 else ''}  ·  {size_display} on disk")
-            tone = "#34d399"
-        self.summary_dot.setStyleSheet(f"background-color: {tone}; border-radius: 3px; border: none;")
+            self.summary_text = f"{clip_count} clip{'s' if clip_count != 1 else ''}  ·  {size_display} on disk"
+
+    def header_widgets(self):
+        """Filter dropdown and search field, for the window to place in its header row."""
+        return [self.filter_combo, self.search_edit]
 
     def update_banners(self):
         items = self.model._all_items
@@ -372,11 +409,11 @@ class FootageLibraryStage(QWidget):
             if vfr_count > 0:
                 parts.append(f"{vfr_count} VFR")
             if interlaced_count > 0:
-                parts.append(f"{interlaced_count} Interlaced")
-            summary = " and ".join(parts)
+                parts.append(f"{interlaced_count} interlaced")
+            n = uneven_count + vfr_count + interlaced_count
+            what = "drift or comb" if (vfr_count or interlaced_count) else "drift"
             self.vfr_banner_lbl.setText(
-                f"{summary} clip{'s' if (vfr_count + interlaced_count + uneven_count) != 1 else ''} may drift or comb in Premiere. "
-                "Fix before cutting."
+                f"{' and '.join(parts)} clip{'s' if n != 1 else ''} may {what} in Premiere. Fix before cutting."
             )
             self.vfr_banner.show()
         else:
@@ -405,9 +442,7 @@ class FootageLibraryStage(QWidget):
         items = [self.model.item_at(i.row()) for i in sm.selectedRows()] if sm else []
         self.model.set_checked_items([it for it in items if it])  # emits selection_changed -> action bar
         all_visible = self.model.rowCount() > 0 and len(items) == self.model.rowCount()
-        self.select_all_cb.blockSignals(True)
-        self.select_all_cb.setChecked(all_visible)
-        self.select_all_cb.blockSignals(False)
+        self.check_header.set_state(2 if all_visible else (1 if items else 0))
 
     def _select_items(self, items: List[FootageMatchItem]):
         """Selects the visible rows for `items` (checkboxes follow via the mirror)."""
@@ -426,6 +461,8 @@ class FootageLibraryStage(QWidget):
             self._on_table_selection_changed()
 
     def eventFilter(self, obj, e):
+        if obj is self.table and e.type() == QEvent.Resize:
+            QTimer.singleShot(0, self._fit_columns_to_width)  # viewport has its new width only after this event
         # Clicking the checkbox column toggles just that row (like Ctrl+click) instead of
         # replacing the selection; swallow the rest so the delegate doesn't toggle it twice.
         if obj is self.table.viewport() and e.type() in (
@@ -445,22 +482,56 @@ class FootageLibraryStage(QWidget):
         self._vfr_hint_dismissed = True
         self.vfr_banner.hide()
 
-    def _on_select_all_toggled(self, state: int):
-        checked = (state == Qt.Checked.value or state == True)
-        if checked:
+    def set_all_selected(self, selected: bool):
+        if selected:
             self.table.selectAll()
         else:
             self.table.clearSelection()
 
+    def _on_header_toggle_all(self):
+        # Anything short of "all selected" selects all; a full selection clears
+        sm = self.table.selectionModel()
+        n = len(sm.selectedRows()) if sm else 0
+        self.set_all_selected(not (self.model.rowCount() > 0 and n == self.model.rowCount()))
+
+    def _fit_status_column(self):
+        """Sizes the status column to its longest text so e.g. 'UNEVEN AUDIO' is never cut off."""
+        M = FootageLibraryModel
+        fm = QFontMetrics(self.model._FONT_BY_COL[M.COL_FLAGS] or self.table.font())
+        widest = max((fm.horizontalAdvance(r[M.COL_FLAGS]) for r in self.model._row_display_cache), default=0)
+        want = max(72, min(280, widest + 24))  # 16px cell padding + a little air
+        if self.table.columnWidth(M.COL_FLAGS) != want:
+            self.table.setColumnWidth(M.COL_FLAGS, want)
+        self._fit_columns_to_width()
+
+    def _fit_columns_to_width(self):
+        """On a narrow window Folder, then Format, give way so the name keeps at least ~200px."""
+        M = FootageLibraryModel
+        t = self.table
+        avail = t.viewport().width()
+        if avail <= 0:
+            return
+        fixed = {c: t.columnWidth(c) for c in (M.COL_CHECK, M.COL_DURATION, M.COL_SIZE, M.COL_FLAGS)}
+        base = sum(fixed.values())
+        hide_folder = avail - base - 100 - 156 < 200
+        hide_format = hide_folder and (avail - base - 156 < 200)
+        for col, hide, w in ((M.COL_FOLDER, hide_folder, 100), (M.COL_FORMAT, hide_format, 156)):
+            if t.isColumnHidden(col) != hide:
+                t.setColumnHidden(col, hide)
+                if not hide:
+                    t.setColumnWidth(col, w)
+                t.horizontalHeader().viewport().update()
+                t.viewport().update()
+
     def _apply_filters(self, *_):
         idx = self.filter_combo.currentIndex()
-        modes = {0: "ALL", 1: "VFR", 2: "INTERLACED", 3: "OFFLINE", 4: "LARGEST", 5: "VIDEO", 6: "PHOTO"}
+        modes = {0: "ALL", 1: "VFR", 2: "INTERLACED", 3: "OFFLINE", 4: "LARGEST", 5: "VIDEO", 6: "PHOTO", 7: "ALL"}
         mode = modes.get(idx, "ALL")
         keep = self.model.get_checked_items()
         self.model.set_filter(
             mode=mode,
             search_query=self.search_edit.text(),
-            group_by_folder=self.group_folder_cb.isChecked(),
+            group_by_folder=(idx == 7),
         )
         self._select_items(keep)  # model reset drops the view selection; restore visible picks
 
@@ -489,9 +560,7 @@ class FootageLibraryStage(QWidget):
         self.action_bar.set_selection_count(len(selected), len(online), len(reencodable), single_still)
 
     def _clear_all_selections(self):
-        self.select_all_cb.blockSignals(True)
-        self.select_all_cb.setChecked(False)
-        self.select_all_cb.blockSignals(False)
+        self.check_header.set_state(0)
         if self.table.selectionModel():
             self.table.selectionModel().clearSelection()
         self.model.clear_selection()
@@ -668,10 +737,6 @@ class FootageLibraryStage(QWidget):
         row_line = "rgba(255, 255, 255, 0.05)" if is_dark else "rgba(0, 0, 0, 0.06)"
         hover_col = "rgba(255, 255, 255, 0.04)" if is_dark else "rgba(0, 0, 0, 0.04)"
 
-        self.summary_lbl.setStyleSheet(f"color: {muted_col}; font-size: 12px; border: none; background: transparent;")
-        if not self.summary_dot.styleSheet():
-            self.summary_dot.setStyleSheet("background-color: #6f737b; border-radius: 3px; border: none;")
-
         # Notices: soft tint, no outline, same height as a toolbar row
         self.vfr_banner.setStyleSheet("""
             QFrame#LibraryVfrBanner {
@@ -681,6 +746,16 @@ class FootageLibraryStage(QWidget):
             }
         """)
         self.vfr_banner_lbl.setStyleSheet("color: #fbbf24; font-size: 12px; border: none; background: transparent;")
+        # Fluent's link button keeps ~11px of vertical padding, which leaves a 26px button too little room for its
+        # text: the letters touch the edges. Fixed padding, a 13px font and the theme colour keep it readable.
+        from qfluentwidgets import themeColor
+        for link_btn in (self.select_vfr_btn, self.back_relink_btn):
+            link_btn.setStyleSheet(
+                "HyperlinkButton { background: transparent; border: none; border-radius: 5px; padding: 0px 10px;"
+                f" font-size: 13px; color: {themeColor().name()}; }}"
+                " HyperlinkButton:hover { background: rgba(255, 255, 255, 0.07); }"
+                " HyperlinkButton:pressed { background: rgba(255, 255, 255, 0.04); }")
+            link_btn.setFixedHeight(28)
         self.offline_banner.setStyleSheet("""
             QFrame#LibraryOfflineBanner {
                 background-color: rgba(248, 113, 113, 0.08);
@@ -695,6 +770,7 @@ class FootageLibraryStage(QWidget):
         selected_col = f"rgba({rgb}, 0.18)"
         selected_hover_col = f"rgba({rgb}, 0.25)"
         self.check_delegate.set_colors(accent.name(), is_dark)
+        self.check_header.set_colors(accent.name(), is_dark)
 
         # Flat list: hairlines between rows, no outer box
         self.table.setStyleSheet(f"""

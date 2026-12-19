@@ -575,9 +575,16 @@ def test_library_row_click_checks_box_and_box_click_toggles(qapp, tmp_path):
     assert not stage.action_bar.isHidden()
     click(2, model.COL_CHECK)           # box click again removes only that row
     assert checked_rows() == [1]
-    stage.select_all_cb.setChecked(True)
+    hdr = stage.check_header      # the select-all box is the first column's header
+    QTest.mouseClick(hdr.viewport(), Qt.LeftButton, Qt.NoModifier,
+                     QPoint(hdr.sectionViewportPosition(0) + hdr.sectionSize(0) // 2, hdr.height() // 2))
     qapp.processEvents()
     assert checked_rows() == [0, 1, 2]
+    QTest.mouseClick(hdr.viewport(), Qt.LeftButton, Qt.NoModifier,
+                     QPoint(hdr.sectionViewportPosition(0) + hdr.sectionSize(0) // 2, hdr.height() // 2))
+    qapp.processEvents()
+    assert checked_rows() == []   # a second click clears
+    click(0, model.COL_NAME)
     stage._clear_all_selections()
     qapp.processEvents()
     assert checked_rows() == []

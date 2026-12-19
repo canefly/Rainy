@@ -56,7 +56,9 @@ if (Test-Path $MetaReader) {
 }
 
 # 3. Clean any orphaned compiler or running application instances
-Get-Process -Name "Rainy", "cl" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+# Only the copies that live in this build folder (they lock the files being rebuilt) and the compiler: never an
+# installed Rainy the editor is working in.
+Get-Process -Name "Rainy", "cl" -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq "cl" -or ($_.Path -and $_.Path -like "$ProjectRoot\dist_nuitka\*") } | Stop-Process -Force -ErrorAction SilentlyContinue
 
 # 4. Run Nuitka Compilation
 Write-Host ">>> Invoking Nuitka compiler..." -ForegroundColor Green

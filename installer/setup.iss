@@ -5,7 +5,7 @@
 ; ==============================================================================
 
 #define MyAppName "Rainy"
-#define MyAppVersion "2.5.0"
+#define MyAppVersion "2.5.1"
 #define MyAppPublisher "Canefly"
 #define MyAppURL "https://github.com/canefly/Rainy"
 #define MyAppExeName "Rainy.exe"
@@ -69,6 +69,17 @@ Root: HKA; Subkey: "Software\Classes\.rainyproj"; ValueType: string; ValueName: 
 Root: HKA; Subkey: "Software\Classes\Rainy.Project"; ValueType: string; ValueName: ""; ValueData: "Rainy Project File"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\Rainy.Project\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\assets\logo.ico,0"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\Rainy.Project\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
+
+[Code]
+// AI apps (Claude, Codex...) keep knot-mcp.exe running, and Windows will not replace a running file: Setup stopped on
+// "DeleteFile failed; code 5". Stop it first. The AI app starts it again the next time it needs it.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM knot-mcp.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Result := '';
+end;
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

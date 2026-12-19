@@ -1,7 +1,7 @@
 import os
 import webbrowser
 from typing import Dict, List, Optional
-from PySide6.QtCore import Qt, Signal, QThreadPool, QEvent, QSize, QRectF, QPoint
+from PySide6.QtCore import Qt, Signal, QThreadPool, QEvent, QSize, QRectF, QPoint, QPointF
 from PySide6.QtGui import QCursor, QColor, QFontMetrics, QPainter, QPainterPath, QPixmap, QImage, QBrush, QPen
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame,
@@ -23,6 +23,7 @@ from ...core.unfurl_engine import format_bytes_display, unfurl_engine, direct_fi
 from ...core.render_queue import render_queue, RenderJob
 from .widgets import safe_copy_to_clipboard, StatusDot, GpuSmoothScroller, MiddleClickAutoScroller
 from .footage import QueueStrip, FootageLibraryStage, TranscribeStage, ReviewStage
+from .footage.queue_strip import RenderQueuePanel
 from .footage.stills import thumbnail_tooltip_html
 
 
@@ -111,6 +112,60 @@ class _CachedCardShadow(QWidget):
             QPainter(self).drawPixmap(0, 0, self._pix)
 
 
+class _CardResizeGrip(QWidget):
+    """Corner grip that resizes the (centred) card. The card grows on both sides, so the card
+    changes by twice the drag distance and its corner follows the cursor."""
+    SIZE = 16
+
+    def __init__(self, card: QWidget, on_resize):
+        super().__init__(card)
+        self._card = card
+        self._on_resize = on_resize
+        self._start = None
+        self.setFixedSize(self.SIZE, self.SIZE)
+        self.setCursor(Qt.SizeFDiagCursor)
+        self.setToolTip("Drag to resize")
+        card.installEventFilter(self)
+        self._place()
+
+    def _place(self):
+        self.move(self._card.width() - self.SIZE - 2, self._card.height() - self.SIZE - 2)
+        self.raise_()
+
+    def eventFilter(self, obj, e):
+        if obj is self._card and e.type() in (QEvent.Resize, QEvent.Show):
+            self._place()
+        return False
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        col = QColor(ThemeManager.get_palette().get("muted", "#94a3b8"))
+        col.setAlpha(150)
+        p.setPen(QPen(col, 1.4))
+        s = self.SIZE
+        for k in (4, 8, 12):
+            p.drawLine(QPointF(s - 2, s - 2 - k), QPointF(s - 2 - k, s - 2))
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._start = (e.globalPosition(), self._card.width(), self._card.height())
+            e.accept()
+
+    def mouseMoveEvent(self, e):
+        if self._start:
+            pos, w, h = self._start
+            d = e.globalPosition() - pos
+            self._on_resize(int(w + 2 * d.x()), int(h + 2 * d.y()), False)
+            e.accept()
+
+    def mouseReleaseEvent(self, e):
+        if self._start:
+            self._start = None
+            self._on_resize(self._card.width(), self._card.height(), True)
+            e.accept()
+
+
 class FootageRelinkDialog(MessageBoxBase):
     """
     Two-Stage Footage Relink & Media Audit / Library Modal.
@@ -120,6 +175,9 @@ class FootageRelinkDialog(MessageBoxBase):
       media audit verification, and sequential background FFmpeg render queue.
     Strictly NO emojis are used in icons, labels, or badges.
     """
+
+    _SIZE_KEY = "footage_dialog_size"
+    MIN_CARD = (700, 460)
 
     footage_linked = Signal(str, dict)      # (footage_folder, linked_footage_map), once, on close
     footage_changed = Signal(str, dict)     # same, live: the workspace behind the window follows along
@@ -179,11 +237,20 @@ class FootageRelinkDialog(MessageBoxBase):
         self._committed = False
         self._published = (self.footage_dir, dict(self._initial_linked))
 
-        # Dialog Sizing: one fixed size for every tab so switching never makes the window jump
-        parent_w = target_parent.width() if target_parent else 980
-        parent_h = target_parent.height() if target_parent else 720
-        self.widget.setFixedWidth(min(920, max(740, parent_w - 40)))
-        self.widget.setFixedHeight(min(640, max(480, parent_h - 60)))
+        # Dialog sizing: one size for every tab so switching never makes the window jump. The user
+        # can drag the corner grip to resize; the size is remembered between sessions.
+        self._parent_w = target_parent.width() if target_parent else 980
+        self._parent_h = target_parent.height() if target_parent else 720
+        w0 = min(920, max(740, self._parent_w - 40))
+        h0 = min(640, max(480, self._parent_h - 60))
+        saved = str(db.get_setting(self._SIZE_KEY, "") or "")
+        if "x" in saved:
+            try:
+                sw, sh = (int(v) for v in saved.split("x", 1))
+                w0, h0 = sw, sh
+            except ValueError:
+                pass
+        self._set_card_size(w0, h0, False)
 
         # Changes save as they happen; the X / Esc closes. No Apply & Save / Close footer.
         self.buttonGroup.hide()
@@ -209,7 +276,12 @@ class FootageRelinkDialog(MessageBoxBase):
 
         self.header_title = QLabel("Footage & Media", self.widget)
         self.header_title.setObjectName("RelinkDialogTitle")
-        title_row.addWidget(self.header_title, 1, Qt.AlignVCenter)
+        title_row.addWidget(self.header_title, 0, Qt.AlignVCenter)
+        title_row.addStretch(1)
+
+        # Library tab tools live up here (filter / sort + search); hidden on the other tabs
+        self.header_tools: list = []
+        self._title_row = title_row
 
         self.close_btn = TransparentToolButton(FluentIcon.CLOSE, self.widget)
         self.close_btn.setFixedSize(28, 28)
@@ -229,7 +301,8 @@ class FootageRelinkDialog(MessageBoxBase):
             self.stage_tabs.slideAni.setValue(endValue)
             self.stage_tabs.update()
         self.stage_tabs.slideAni.startAnimation = _instant_stage_tab_slide
-        for key, text in (("relink", "Relink"), ("library", "Library"), ("transcribe", "Transcribe"), ("review", "Review")):
+        for key, text in (("relink", "Relink"), ("library", "Library"), ("transcribe", "Transcribe"),
+                          ("review", "Review"), ("queue", "Queue")):
             # PivotItem.itemClicked emits a bool; swallow it so it can't overwrite the route key
             self.stage_tabs.addItem(
                 routeKey=key, text=text, onClick=lambda *_, k=key: self.switch_stage(k)
@@ -406,6 +479,12 @@ class FootageRelinkDialog(MessageBoxBase):
         self.library_stage.properties_requested.connect(self._show_properties_dialog)
         self.library_stage.switch_to_relink_requested.connect(lambda: self.switch_stage("relink"))
         self.stage_stack.addWidget(self.library_stage)
+        # Filter / sort dropdown and search sit in the header row, before the close button
+        self.library_stage.search_edit.setFixedWidth(240)
+        for i, w in enumerate(self.library_stage.header_widgets()):
+            self._title_row.insertWidget(2 + i, w, 0, Qt.AlignVCenter)
+            w.hide()
+            self.header_tools.append(w)
 
         # --- Stage C: Dedicated VO Transcription Hub ---
         self.transcribe_stage = TranscribeStage(
@@ -426,6 +505,12 @@ class FootageRelinkDialog(MessageBoxBase):
         self.review_stage.open_transcribe_requested.connect(lambda: self.switch_stage("transcribe"))
         self.stage_stack.addWidget(self.review_stage)
 
+        # --- Stage E: Render queue, full size ---
+        self.queue_page = RenderQueuePanel(self.stage_stack)
+        self.stage_stack.addWidget(self.queue_page)
+        render_queue.queue_changed.connect(self._update_queue_tab_label)
+        self._update_queue_tab_label()
+
         self.content_layout.addLayout(stage_wrap, 1)
 
         # =====================================================================
@@ -433,6 +518,8 @@ class FootageRelinkDialog(MessageBoxBase):
         # =====================================================================
         self.queue_strip = QueueStrip(self.widget)
         self.queue_strip.open_transcribe_requested.connect(lambda: self.switch_stage("transcribe"))
+        self.queue_strip.open_queue_requested.connect(lambda: self.switch_stage("queue"))
+        self.card_grip = _CardResizeGrip(self.widget, self._set_card_size)
         self.viewLayout.addWidget(self.queue_strip)  # edge to edge, below the inset content
         self.vo_header_stat_lbl = self.queue_strip.vo_lbl
         self._refresh_vo_header_status()
@@ -462,8 +549,38 @@ class FootageRelinkDialog(MessageBoxBase):
     def set_project_relink_confirmed(self, confirmed: bool):
         db.set_setting(self._confirm_setting_key(), "true" if confirmed else "false")
 
+    def _set_card_size(self, w: int, h: int, remember: bool = True):
+        """Clamps and applies the card size (min size, and never bigger than the window behind it)."""
+        parent = self.parentWidget()
+        pw = parent.width() if parent and parent.width() > 0 else self._parent_w
+        ph = parent.height() if parent and parent.height() > 0 else self._parent_h
+        mw, mh = self.MIN_CARD
+        w = max(mw, min(int(w), max(mw, pw - 24)))
+        h = max(mh, min(int(h), max(mh, ph - 24)))
+        self.widget.setFixedSize(w, h)
+        if remember:
+            try:
+                db.set_setting(self._SIZE_KEY, f"{w}x{h}")
+            except Exception:
+                pass
+
+    def _update_queue_tab_label(self):
+        item = self.stage_tabs.items.get("queue")
+        if item is None:
+            return
+        c = render_queue.get_summary_counts()
+        active = c.get("queued", 0) + sum(1 for j in render_queue.jobs if j.status == "RUNNING")
+        item.setText(f"Queue · {active}" if active else "Queue")
+        item.adjustSize()
+
     def switch_stage(self, stage_key: str):
-        # The activity dock stays visible on every tab; only the page changes.
+        # The status bar stays visible on every tab; only the page changes.
+        for w in getattr(self, "header_tools", []):
+            w.setVisible(stage_key == "library")
+        if stage_key == "queue":
+            self.stage_stack.setCurrentWidget(self.queue_page)
+            self.stage_tabs.setCurrentItem("queue")
+            return
         if stage_key == "library":
             self.run_health_check()
             self.library_stage.set_items(self.match_items)
@@ -812,6 +929,7 @@ class FootageRelinkDialog(MessageBoxBase):
         self.relink_status_dot.update()
 
         self.library_stage.set_summary(linked, size_display)
+        self.queue_strip.set_disk_summary(self.library_stage.summary_text if linked > 0 else "")
 
         self.filter_combo.setItemText(0, f"All Files ({total})")
         self.filter_combo.setItemText(1, f"Linked ({linked})")
@@ -1197,7 +1315,6 @@ class FootageRelinkDialog(MessageBoxBase):
     def _on_jobs_queued(self, added_jobs: list):
         if not added_jobs:
             return
-        self.queue_strip.set_expanded(True)
         self.queue_strip.refresh()
         self.library_stage.model.refresh_rows()
         InfoBar.success(
